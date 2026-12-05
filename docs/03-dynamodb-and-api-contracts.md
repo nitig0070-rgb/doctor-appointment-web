@@ -23,6 +23,7 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | **Appointment (Doctor Index)** | `DOCTOR#<doctorId>` | `APPT#<slotDate>#<apptId>` | — | — | — | — |
 | **Appointment (Status Index)** | `APPT_STATUS#<status>` | `DATE#<slotDate>#<apptId>` | — | — | — | — |
 | **Medical Report Metadata** | `APPT#<apptId>` | `REPORT#<reportId>` | `PATIENT_REPORTS#<patientId>` | `CREATED#<createdAt>#<reportId>` | — | — |
+| **Report Cleanup / Expiry Task** | `REPORT_CLEANUP#PENDING` | `TASK#<expiresAt>#<reportId>` | — | — | — | — |
 | **Prescription** | `APPT#<apptId>` | `PRESCRIPTION#<rxId>` | `PATIENT_RX#<patientId>` | `CREATED#<createdAt>#<rxId>` | — | — |
 | **Payment / Refund** | `APPT#<apptId>` | `PAYMENT#<paymentId>` | `PAYMENTS#ALL` | `CREATED#<createdAt>#<paymentId>` | `RAZORPAY#<razorpayOrderId>` | `META` |
 | **In-App Notification** | `USER#<userId>` | `NOTIF#<createdAt>#<notifId>` | — | — | — | — |
@@ -130,10 +131,10 @@ Standard error envelope:
 | **Appointments** | `GET /appointments/:apptId` | Owner / Assigned / `ADMIN` | Appointment details |
 | **Appointments** | `PATCH /appointments/:apptId/status` | `DOCTOR` / `PATIENT` / `ADMIN` | Confirm, reject, or cancel + stats/audit/realtime/email |
 | **Appointments** | `DELETE /appointments/:apptId` | `ADMIN` / Owner (`PENDING`) | Cancel/delete appointment + audit log |
-| **Reports** | `POST /appointments/:apptId/reports/presign-upload` | `PATIENT` (owner) | Validate MIME (`PDF/JPG/PNG`) & size (`<= 5 MB`), issue 60s S3 PUT URL |
-| **Reports** | `POST /appointments/:apptId/reports/confirm` | `PATIENT` (owner) | Run S3 `HeadObject` check, save DynamoDB metadata, notify doctor |
-| **Reports** | `GET /appointments/:apptId/reports` | `PATIENT` (owner) / Assigned `DOCTOR` | List reports metadata |
-| **Reports** | `GET /appointments/:apptId/reports/:reportId/download-url` | `PATIENT` (owner) / Assigned `DOCTOR` | Authorize & return 60s pre-signed S3 GET URL + audit log |
+| **Reports** | `POST /appointments/:apptId/reports/presign-upload` | `PATIENT` (owner) | Validate extension/MIME/size (`<= 5 MB`), create `PENDING_UPLOAD` + cleanup index, return 60s staging PUT URL (`If-None-Match: *`) |
+| **Reports** | `POST /appointments/:apptId/reports/confirm` | `PATIENT` (owner) | Atomic `PENDING_UPLOAD -> CONFIRMING -> CONFIRMED` (or idempotent `200` if confirmed), verify S3 size & magic bytes, promote to immutable `validated/` key |
+| **Reports** | `GET /appointments/:apptId/reports` | `PATIENT` (owner) / Assigned approved `DOCTOR` / `ADMIN` (metadata) | List sanitized `CONFIRMED` report metadata (no internal S3 keys/bucket names) |
+| **Reports** | `GET /appointments/:apptId/reports/:reportId/download-url` | `PATIENT` (owner) / Assigned approved `DOCTOR` (**`ADMIN` blocked `403`**) | Authorize caller & `CONFIRMED` state, return 60s attachment GET URL for validated immutable object |
 | **Prescriptions** | `POST /appointments/:apptId/prescriptions` | Assigned `DOCTOR` | Add prescription + notify patient (in-app + email) |
 | **Prescriptions** | `GET /appointments/:apptId/prescriptions` | Owner / Assigned `DOCTOR` | View prescriptions |
 | **Payments** | `POST /appointments/:apptId/payments/order` | `PATIENT` (owner) | Create Razorpay Test order |

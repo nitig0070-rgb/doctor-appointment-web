@@ -132,7 +132,13 @@
             {
               "AllowedOrigins": [{ "Ref": "AllowedCorsOrigin" }],
               "AllowedMethods": ["PUT", "GET", "HEAD"],
-              "AllowedHeaders": ["Content-Type", "Content-Length", "x-amz-server-side-encryption"],
+              "AllowedHeaders": [
+                "Content-Type",
+                "Content-Length",
+                "x-amz-server-side-encryption",
+                "If-None-Match"
+              ],
+              "ExposedHeaders": ["ETag"],
               "MaxAge": 300
             }
           ]
@@ -442,6 +448,11 @@
               },
               {
                 "Effect": "Allow",
+                "Action": ["s3:DeleteObject"],
+                "Resource": { "Fn::Sub": "${MedicalReportsBucket.Arn}/staging/*" }
+              },
+              {
+                "Effect": "Allow",
                 "Action": ["ses:SendEmail", "ses:SendRawEmail"],
                 "Resource": "*"
               },
@@ -496,6 +507,50 @@
             }
           }
         ]
+      }
+    },
+    "ReportCleanupFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/reportCleanup.handler",
+        "Environment": {
+          "Variables": {
+            "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
+            "REPORTS_BUCKET_NAME": { "Ref": "MedicalReportsBucket" }
+          }
+        },
+        "Policies": [
+          {
+            "DynamoDBCrudPolicy": {
+              "TableName": { "Ref": "DoctorAppointmentTable" }
+            }
+          },
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["s3:HeadObject"],
+                "Resource": { "Fn::Sub": "${MedicalReportsBucket.Arn}/*" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["s3:DeleteObject"],
+                "Resource": { "Fn::Sub": "${MedicalReportsBucket.Arn}/staging/*" }
+              }
+            ]
+          }
+        ],
+        "Events": {
+          "CleanupSchedule": {
+            "Type": "Schedule",
+            "Properties": {
+              "Schedule": "rate(15 minutes)",
+              "Description": "Periodic bounded sweep for expired PENDING_UPLOAD and orphan staging S3 medical reports",
+              "Enabled": true
+            }
+          }
+        }
       }
     }
   },

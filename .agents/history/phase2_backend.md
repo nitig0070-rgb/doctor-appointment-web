@@ -47,9 +47,36 @@
 
 ---
 
-## Increment 5 — Appointments CRUD, Confirm/Reject & 1,050-Record Seed (Implemented, Pending Review)
+## Increment 5 — Appointments CRUD, Confirm/Reject & 1,050-Record Seed (Committed & Pushed)
+- **Commits Pushed to `origin/main` (`doctor-appointment-web`):**
+  1. `60ef2e5` — `feat(appointments): implement transactional appointments CRUD, cursor pagination, and 1,050-record idempotent seeder`
+  2. `8b75100` — `test(appointments): add transaction composition, concurrency race, 1,050-record seed, and pagination tests`
+- **Cumulative Meaningful Commits (Both Repos):** `18` (`doctor-appointment-web`) + `6` (`doctor-appointment-mobile`) = **24 commits**.
 
-### Key Transaction, Consistency & Pagination Decisions
+---
+
+## Increment 6 — Private S3 Medical Report Uploads, Lease Recovery & Unified REST Router (Implemented & Tested Locally)
+
+### Key Security, Immutability & Cleanup Decisions
+1. **Immutable Validated Uploads (`staging/` -> `validated/` + `If-None-Match: *`):**
+   - Original sanitized filenames live in DynamoDB metadata only—never in S3 keys.
+   - Pre-signed PUT targets `staging/reports/<apptId>/<reportId>.<ext>` with `If-None-Match: "*"` (preventing PUT URL reuse/overwrites).
+   - Confirmation validates S3 `HeadObject` size + actual magic bytes (`%PDF-`, JPEG `FF D8 FF`, PNG `89 50 4E 47`), then promotes (`CopyObject` with `CopySourceIfMatch` & `IfNoneMatch: "*"`) to immutable `validated/reports/<apptId>/<reportId>.<ext>` and deletes the staging object. Downloads strictly target the validated object (`finalKey` + `validatedETag`).
+2. **Idempotent & Race-Safe Confirmation:**
+   - State machine: `PENDING_UPLOAD -> CONFIRMING` (atomic lease) `-> CONFIRMED | REJECTED_CONTENT | EXPIRED`.
+   - Repeated confirmation on `CONFIRMED` returns deterministic `200 OK` without duplicate S3 checks or duplicate audit logs; concurrent confirmations collide cleanly on the atomic `PENDING_UPLOAD -> CONFIRMING` condition.
+   - Missing staging objects (`404`) release `CONFIRMING -> PENDING_UPLOAD`; expired sessions transition to `EXPIRED` (`410`/`409`); invalid content deletes staging object (or queues cleanup retry), sets `REJECTED_CONTENT`, and emits a single security audit record.
+3. **Abandoned & Orphan Upload Cleanup:**
+   - Scheduled EventBridge cleanup Lambda runs bounded sweeps over `REPORT_CLEANUP#PENDING` using an IAM policy restricted strictly to `s3:DeleteObject` on `staging/*` (cannot delete `validated/*` confirmed medical reports), idempotently deleting failed/expired staging objects and transitioning abandoned `PENDING_UPLOAD` records to `EXPIRED`.
+4. **Privacy & Error/Audit Redaction:**
+   - Pre-signed URLs, bucket names, internal S3 keys, and file bytes never enter DynamoDB audit logs or HTTP error responses. `ADMIN` may list sanitized report metadata but is explicitly blocked (`403 FORBIDDEN`) from `download-url`.
+5. **Stale Lease Reconciliation & Unified Router (`src/handlers/restRouter.ts`):**
+   - Scheduled `ReportCleanupFunction` automatically reconciles expired-lease `CONFIRMING` records when the destination `validated/*` object exists (verifying size, magic bytes, and `eTag`/`versionId` identity) and finalizes `CONFIRMED` with a single `REPORT_UPLOADED` audit even without a patient `/confirm` retry.
+   - All REST route groups (`/auth/*`, `/me`, `/admin/*`, `/doctor/*`, `/doctors*`, `/appointments*`, and `/appointments/:apptId/reports*`) are mounted into `handlers/restRouter.handler`.
+6. **Production Deployment Blocker (Next Hardening Task):**
+   - `@aws-sdk/client-secrets-manager` runtime bootstrap from `APP_SECRETS_ARN` is **not** yet wired into `handlers/restRouter.ts` `createDefaultDependencies()` (which currently reads `SESSION_ENCRYPTION_KEY` from environment configuration). Live AWS production deployment must wait until Secrets Manager runtime bootstrap is implemented and verified.
+
+### Key Transaction, Consistency & Pagination Decisions (Increment 5)
 1. **Unambiguous Index Items & GSI Eventual Consistency:**
    - Main item `APPT#<apptId>/META` (`GSI1PK=APPTS#ALL`, `GSI2PK=PATIENT#<patientId>`), dedicated Doctor item `DOCTOR#<doctorId>/APPT#<date>#<apptId>`, and dedicated Status item `APPT_STATUS#<status>/DATE#<date>#<apptId>`.
    - `GSI1`/`GSI2` are documented and handled as eventually consistent; authorization, state transitions, and single-item reads use strongly consistent base keys (`APPT#`, `DOCTOR#`), while mutations return authoritative base records directly.
