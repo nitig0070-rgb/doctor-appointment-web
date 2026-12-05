@@ -94,4 +94,51 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     ).toBeDefined();
     expect(template.Resources.RestApiRouterFunction?.Properties?.KmsKeyArn).toBeDefined();
   });
+
+  it("enforces If-None-Match S3 CORS header and staging-only S3 delete IAM permissions", () => {
+    const bucketProps = template.Resources.MedicalReportsBucket?.Properties as {
+      VersioningConfiguration?: { Status: string };
+      CorsConfiguration?: {
+        CorsRules: Array<{ AllowedHeaders: string[]; AllowedMethods: string[] }>;
+      };
+    };
+    expect(bucketProps.VersioningConfiguration?.Status).toBe("Enabled");
+    expect(bucketProps.CorsConfiguration?.CorsRules[0]?.AllowedHeaders).toContain(
+      "If-None-Match"
+    );
+
+    const restProps = template.Resources.RestApiRouterFunction?.Properties as {
+      Handler?: string;
+      Policies: Array<{ Statement?: Array<{ Action: string[]; Resource: unknown }> }>;
+    };
+    expect(restProps.Handler).toBe("handlers/restRouter.handler");
+    const restPolicies = restProps.Policies;
+    const restDeleteStatements = restPolicies
+      .flatMap((p) => p.Statement ?? [])
+      .filter((s) => s.Action.includes("s3:DeleteObject"));
+    expect(restDeleteStatements).toHaveLength(1);
+    expect(restDeleteStatements[0]?.Resource).toEqual({
+      "Fn::Sub": "${MedicalReportsBucket.Arn}/staging/*",
+    });
+
+    const cleanupFn = template.Resources.ReportCleanupFunction;
+    expect(cleanupFn?.Type).toBe("AWS::Serverless::Function");
+    const cleanupProps = cleanupFn?.Properties as {
+      Handler: string;
+      Events: Record<string, { Type: string; Properties: { Schedule: string; Enabled: boolean } }>;
+      Policies: Array<{ Statement?: Array<{ Action: string[]; Resource: unknown }> }>;
+    };
+    expect(cleanupProps.Handler).toBe("handlers/reportCleanup.handler");
+    expect(cleanupProps.Events.CleanupSchedule?.Type).toBe("Schedule");
+    expect(cleanupProps.Events.CleanupSchedule?.Properties.Enabled).toBe(true);
+
+    const cleanupStatements = cleanupProps.Policies.flatMap((p) => p.Statement ?? []);
+    const cleanupDeleteStatements = cleanupStatements.filter((s) =>
+      s.Action.includes("s3:DeleteObject")
+    );
+    expect(cleanupDeleteStatements).toHaveLength(1);
+    expect(cleanupDeleteStatements[0]?.Resource).toEqual({
+      "Fn::Sub": "${MedicalReportsBucket.Arn}/staging/*",
+    });
+  });
 });

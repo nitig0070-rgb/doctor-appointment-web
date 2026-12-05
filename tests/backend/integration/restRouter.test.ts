@@ -1,0 +1,341 @@
+import type { APIGatewayProxyEvent } from "aws-lambda";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createRestRouterHandler } from "../../../backend/src/handlers/restRouter.js";
+import type { JwtVerifier } from "../../../backend/src/middleware/auth.js";
+import { RateLimiter } from "../../../backend/src/middleware/rateLimit.js";
+import { AppointmentRepository } from "../../../backend/src/repositories/appointmentRepository.js";
+import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
+import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
+import { IdempotencyService } from "../../../backend/src/repositories/idempotencyRepository.js";
+import { ReportRepository } from "../../../backend/src/repositories/reportRepository.js";
+import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
+import { AppointmentService } from "../../../backend/src/services/appointmentService.js";
+import { AuthService } from "../../../backend/src/services/authService.js";
+import { DoctorService } from "../../../backend/src/services/doctorService.js";
+import { ReportService } from "../../../backend/src/services/reportService.js";
+import type { AuthenticatedUser } from "../../../backend/src/types/common.js";
+import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
+import {
+  InMemoryEmailProvider,
+  LocalCognitoTestHarness,
+} from "../helpers/mockCognitoAndEmail.js";
+import { MockS3StorageProvider } from "../helpers/mockS3Storage.js";
+
+const PDF_BYTES = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a]);
+const SESSION_KEY = "test-session-encryption-key-must-be-at-least-32-chars";
+
+const patientCaller: AuthenticatedUser = {
+  userId: "usr_patient_1",
+  email: "patient1@example.com",
+  role: "PATIENT",
+  groups: ["PATIENT"],
+};
+
+const doctorCaller: AuthenticatedUser = {
+  userId: "usr_doc_1",
+  email: "doc1@example.com",
+  role: "DOCTOR",
+  groups: ["DOCTOR"],
+  doctorId: "doc_1",
+};
+
+const adminCaller: AuthenticatedUser = {
+  userId: "usr_admin_1",
+  email: "admin@example.com",
+  role: "ADMIN",
+  groups: ["ADMIN"],
+};
+
+const TOKEN_MAP = new Map<string, AuthenticatedUser>([
+  ["tok-patient-1", patientCaller],
+  ["tok-doc-1", doctorCaller],
+  ["tok-admin-1", adminCaller],
+]);
+
+const testJwtVerifier: JwtVerifier = {
+  async verify(token: string) {
+    const user = TOKEN_MAP.get(token);
+    if (!user) throw new Error("Invalid test token");
+    return {
+      sub: user.userId,
+      email: user.email,
+      "cognito:groups": user.groups,
+      ...(user.doctorId ? { "custom:doctorId": user.doctorId } : {}),
+    };
+  },
+};
+
+function makeEvent(params: {
+  method: string;
+  path: string;
+  caller?: AuthenticatedUser;
+  body?: Record<string, unknown>;
+  query?: Record<string, string>;
+}): APIGatewayProxyEvent {
+  const token = params.caller
+    ? [...TOKEN_MAP.entries()].find(([, u]) => u.userId === params.caller!.userId)?.[0]
+    : undefined;
+
+  return {
+    httpMethod: params.method,
+    path: params.path,
+    resource: params.path,
+    headers: {
+      Origin: "http://localhost:3000",
+      "X-Forwarded-For": "203.0.113.42",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    multiValueHeaders: {},
+    queryStringParameters: params.query ?? null,
+    multiValueQueryStringParameters: null,
+    pathParameters: null,
+    stageVariables: null,
+    body: params.body ? JSON.stringify(params.body) : null,
+    isBase64Encoded: false,
+    requestContext: {
+      accountId: "123456789012",
+      apiId: "test",
+      protocol: "HTTP/1.1",
+      httpMethod: params.method,
+      path: params.path,
+      stage: "test",
+      requestId: "req_unified_1",
+      requestTimeEpoch: Date.now(),
+      resourceId: "res",
+      resourcePath: params.path,
+      identity: { sourceIp: "203.0.113.42" } as never,
+      authorizer: null,
+    },
+  };
+}
+
+describe("Unified REST Router Entrypoint Integration", () => {
+  let storage: MockS3StorageProvider;
+  let unifiedHandler: ReturnType<typeof createRestRouterHandler>;
+  let appointmentId: string;
+
+  beforeEach(async () => {
+    const db = new InMemoryDynamoDbAdapter();
+    storage = new MockS3StorageProvider();
+    const emailProvider = new InMemoryEmailProvider();
+    const cognito = new LocalCognitoTestHarness({
+      emailProvider,
+      hmacSecret: "hmac-secret-test-value-at-least-32-chars-long",
+    });
+
+    const users = new UserRepository(db);
+    const doctors = new DoctorRepository(db);
+    const appointments = new AppointmentRepository(db, doctors);
+    const reports = new ReportRepository(db);
+    const audit = new AuditRepository(db);
+    const idempotency = new IdempotencyService(db);
+    const rateLimiter = new RateLimiter(db);
+
+    const epoch = Math.floor(new Date("2026-12-10T09:00:00Z").getTime() / 1000);
+    const nowDate = new Date(epoch * 1000);
+    const nowSeconds = () => epoch;
+
+    const authService = new AuthService({
+      users,
+      cognito,
+      audit,
+      rateLimiter,
+      sessionEncryptionKey: SESSION_KEY,
+      nowSeconds,
+    });
+    const doctorService = new DoctorService({
+      doctors,
+      users,
+      cognito,
+      audit,
+      nowSeconds,
+    });
+    const appointmentService = new AppointmentService({
+      appointments,
+      doctors,
+      doctorService,
+      users,
+      audit,
+      idempotency,
+      nowSeconds,
+    });
+    const reportService = new ReportService({
+      reports,
+      appointments,
+      doctorService,
+      storage,
+      audits: audit,
+      rateLimiter,
+      nowSeconds,
+    });
+
+    await users.createUserProfile({
+      userId: patientCaller.userId,
+      name: "Patient One",
+      email: patientCaller.email,
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "APPROVED",
+      now: nowDate,
+    });
+
+    await doctors.onboardDoctorTransaction({
+      doctorId: "doc_1",
+      userId: doctorCaller.userId,
+      email: doctorCaller.email,
+      name: "Dr. One",
+      specialty: "Cardiology",
+      qualifications: "MD",
+      experienceYears: 10,
+      consultationFeeInr: 700,
+      nowIso: nowDate.toISOString(),
+    });
+    await doctors.updateApprovalTransaction({
+      doctorId: "doc_1",
+      userId: doctorCaller.userId,
+      approvalStatus: "APPROVED",
+      expectedVersion: 1,
+      nowIso: nowDate.toISOString(),
+    });
+
+    unifiedHandler = createRestRouterHandler({
+      authService,
+      doctorService,
+      appointmentService,
+      reportService,
+      jwtVerifier: testJwtVerifier,
+      corsOrigin: "http://localhost:3000",
+    });
+
+    const slotRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: "/doctor/slots",
+        caller: doctorCaller,
+        body: { date: "2026-12-12", startTime: "10:00", endTime: "10:30" },
+      })
+    );
+    expect(slotRes.statusCode).toBe(201);
+
+    const apptRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: "/appointments",
+        caller: patientCaller,
+        body: {
+          doctorId: "doc_1",
+          date: "2026-12-12",
+          startTime: "10:00",
+          reason: "Router report verification",
+        },
+      })
+    );
+    expect(apptRes.statusCode).toBe(201);
+    appointmentId = (JSON.parse(apptRes.body) as { appointment: { appointmentId: string } })
+      .appointment.appointmentId;
+  });
+
+  it("dispatches all four report endpoints with auth/RBAC enforcement alongside doctor and appointment routes", async () => {
+    // 1. Unauthenticated request blocked cleanly by unified middleware
+    const unauthRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/reports/upload-url`,
+        body: {
+          fileName: "lab.pdf",
+          contentType: "application/pdf",
+          sizeBytes: PDF_BYTES.byteLength,
+        },
+      })
+    );
+    expect(unauthRes.statusCode).toBe(401);
+
+    // 2. Doctor cannot create patient upload URLs (403)
+    const docUploadRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/reports/upload-url`,
+        caller: doctorCaller,
+        body: {
+          fileName: "lab.pdf",
+          contentType: "application/pdf",
+          sizeBytes: PDF_BYTES.byteLength,
+        },
+      })
+    );
+    expect(docUploadRes.statusCode).toBe(403);
+
+    // 3. Patient presigns via unified handler
+    const presignRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/reports/upload-url`,
+        caller: patientCaller,
+        body: {
+          fileName: "lab.pdf",
+          contentType: "application/pdf",
+          sizeBytes: PDF_BYTES.byteLength,
+        },
+      })
+    );
+    expect(presignRes.statusCode).toBe(201);
+    const presigned = JSON.parse(presignRes.body) as {
+      report: { reportId: string; status: string };
+      requiredHeaders: Record<string, string>;
+    };
+    const reportId = presigned.report.reportId;
+
+    storage.simulateClientPut({
+      key: `staging/reports/${appointmentId}/${reportId}.pdf`,
+      body: PDF_BYTES,
+      headers: presigned.requiredHeaders,
+    });
+
+    // 4. Patient confirms via unified handler
+    const confirmRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/reports/${reportId}/confirm`,
+        caller: patientCaller,
+      })
+    );
+    expect(confirmRes.statusCode).toBe(200);
+    expect(JSON.parse(confirmRes.body)).toMatchObject({
+      report: { reportId, status: "CONFIRMED" },
+    });
+
+    // 5. Admin lists metadata (200) but is blocked from download-url (403)
+    const adminListRes = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: `/appointments/${appointmentId}/reports`,
+        caller: adminCaller,
+      })
+    );
+    expect(adminListRes.statusCode).toBe(200);
+    expect(JSON.parse(adminListRes.body).items).toHaveLength(1);
+
+    const adminDlRes = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: `/appointments/${appointmentId}/reports/${reportId}/download-url`,
+        caller: adminCaller,
+      })
+    );
+    expect(adminDlRes.statusCode).toBe(403);
+
+    // 6. Approved assigned doctor gets download URL (200)
+    const docDlRes = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: `/appointments/${appointmentId}/reports/${reportId}/download-url`,
+        caller: doctorCaller,
+      })
+    );
+    expect(docDlRes.statusCode).toBe(200);
+    expect(JSON.parse(docDlRes.body).downloadUrl).toContain(
+      `validated/reports/${appointmentId}/${reportId}.pdf`
+    );
+  });
+});

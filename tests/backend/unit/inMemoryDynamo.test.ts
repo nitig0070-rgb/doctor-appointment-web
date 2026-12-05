@@ -141,4 +141,61 @@ describe("InMemoryDynamoDbAdapter semantics", () => {
 
     expect(await db.get({ PK: "APPT#1", SK: "META" })).toBeNull();
   });
+
+  it("supports multi-clause conditional delete alongside update in transactWrite", async () => {
+    const db = new InMemoryDynamoDbAdapter();
+    await db.put({
+      item: { PK: "APPT#2", SK: "REPORT#r1", status: "CONFIRMED" },
+    });
+    await db.put({
+      item: {
+        PK: "REPORT_CLEANUP#PENDING",
+        SK: "TASK#001796893500#r1",
+        taskStatus: "PENDING",
+        taskType: "ORPHAN_STAGING_DELETE",
+        attemptCount: 0,
+      },
+    });
+
+    await expect(
+      db.transactWrite([
+        {
+          update: {
+            key: { PK: "APPT#2", SK: "REPORT#r1" },
+            updateExpression: "SET #u0 = :u0",
+            conditionExpression: "#condStatus = :condConfirmed",
+            expressionAttributeNames: {
+              "#u0": "stagingDeletedAt",
+              "#condStatus": "status",
+            },
+            expressionAttributeValues: {
+              ":u0": "2026-12-10T09:10:00.000Z",
+              ":condConfirmed": "CONFIRMED",
+            },
+          },
+        },
+        {
+          delete: {
+            key: { PK: "REPORT_CLEANUP#PENDING", SK: "TASK#001796893500#r1" },
+            conditionExpression:
+              "#condTaskStatus = :condPending AND #condType = :condOrphan AND #condAttempt = :condAttempt",
+            expressionAttributeNames: {
+              "#condTaskStatus": "taskStatus",
+              "#condType": "taskType",
+              "#condAttempt": "attemptCount",
+            },
+            expressionAttributeValues: {
+              ":condPending": "PENDING",
+              ":condOrphan": "ORPHAN_STAGING_DELETE",
+              ":condAttempt": 0,
+            },
+          },
+        },
+      ])
+    ).resolves.toBeUndefined();
+
+    expect(
+      await db.get({ PK: "REPORT_CLEANUP#PENDING", SK: "TASK#001796893500#r1" })
+    ).toBeNull();
+  });
 });
