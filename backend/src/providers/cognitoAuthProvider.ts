@@ -1,5 +1,8 @@
 import {
   AdminAddUserToGroupCommand,
+  AdminCreateUserCommand,
+  AdminGetUserCommand,
+  AdminRemoveUserFromGroupCommand,
   CognitoIdentityProviderClient,
   ConfirmSignUpCommand,
   InitiateAuthCommand,
@@ -25,6 +28,11 @@ export interface CognitoAuthProvider {
   confirmSignUp(params: { email: string; code: string }): Promise<void>;
   resendConfirmationCode(params: { email: string }): Promise<void>;
   addUserToGroup(params: { username: string; group: UserRole }): Promise<void>;
+  removeUserFromGroup(params: { username: string; group: UserRole }): Promise<void>;
+  adminCreateUser(params: {
+    email: string;
+    name: string;
+  }): Promise<{ userSub: string; created: boolean }>;
   initiateCustomAuth(params: { email: string }): Promise<{ session: string }>;
   respondToCustomAuthChallenge(params: {
     email: string;
@@ -107,6 +115,61 @@ export class AwsCognitoAuthProvider implements CognitoAuthProvider {
         GroupName: params.group,
       })
     );
+  }
+
+  async removeUserFromGroup(params: { username: string; group: UserRole }): Promise<void> {
+    await this.client.send(
+      new AdminRemoveUserFromGroupCommand({
+        UserPoolId: this.userPoolId,
+        Username: params.username,
+        GroupName: params.group,
+      })
+    );
+  }
+
+  async adminCreateUser(params: {
+    email: string;
+    name: string;
+  }): Promise<{ userSub: string; created: boolean }> {
+    try {
+      const res = await this.client.send(
+        new AdminCreateUserCommand({
+          UserPoolId: this.userPoolId,
+          Username: params.email,
+          UserAttributes: [
+            { Name: "email", Value: params.email },
+            { Name: "email_verified", Value: "true" },
+            { Name: "name", Value: params.name },
+          ],
+          DesiredDeliveryMediums: ["EMAIL"],
+        })
+      );
+      const subAttr = res.User?.Attributes?.find((a) => a.Name === "sub")?.Value;
+      if (!subAttr) {
+        throw new AppError(
+          500,
+          "INTERNAL_ERROR",
+          "Cognito AdminCreateUser did not return sub attribute"
+        );
+      }
+      return { userSub: subAttr, created: true };
+    } catch (err) {
+      const errName = (err as { name?: string })?.name;
+      if (errName === "UsernameExistsException") {
+        const existing = await this.client.send(
+          new AdminGetUserCommand({
+            UserPoolId: this.userPoolId,
+            Username: params.email,
+          })
+        );
+        const subAttr = existing.UserAttributes?.find((a) => a.Name === "sub")?.Value;
+        if (!subAttr) {
+          throw new AppError(500, "INTERNAL_ERROR", "Existing Cognito user missing sub");
+        }
+        return { userSub: subAttr, created: false };
+      }
+      throw err;
+    }
   }
 
   async initiateCustomAuth(params: { email: string }): Promise<{ session: string }> {

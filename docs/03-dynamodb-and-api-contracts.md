@@ -16,7 +16,9 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **User Profile** | `USER#<userId>` | `PROFILE` | `USERS#<role>` | `NAME#<lowerName>#<userId>` | `EMAIL#<lowerEmail>` | `PROFILE` |
 | **Doctor Profile** | `DOCTOR#<doctorId>` | `PROFILE` | `DOCTORS` | `SPEC#<spec>#<lowerName>#<doctorId>` | `DOCTOR_USER#<userId>` | `PROFILE` |
+| **Doctor Date Schedule Lock** | `DOCTOR#<doctorId>` | `SCHEDULE_LOCK#<YYYY-MM-DD>` | — | — | — | — |
 | **Doctor Slot** | `DOCTOR#<doctorId>` | `SLOT#<YYYY-MM-DD>#<HH:MM>` | `SLOTS#<YYYY-MM-DD>` | `DOCTOR#<doctorId>#<HH:MM>` | — | — |
+| **Pending Cognito Sync Task** | `COGNITO_SYNC#PENDING` | `TASK#<createdAt>#<taskId>` | — | — | — | — |
 | **Appointment (Main)** | `APPT#<apptId>` | `META` | `APPTS#ALL` | `DATE#<createdAt>#<apptId>` | `PATIENT#<patientId>` | `DATE#<slotDate>#<apptId>` |
 | **Appointment (Doctor Index)** | `DOCTOR#<doctorId>` | `APPT#<slotDate>#<apptId>` | `APPTS#STATUS#<status>` | `DATE#<slotDate>#<apptId>` | — | — |
 | **Medical Report Metadata** | `APPT#<apptId>` | `REPORT#<reportId>` | `PATIENT_REPORTS#<patientId>` | `CREATED#<createdAt>#<reportId>` | — | — |
@@ -104,9 +106,14 @@ Standard error envelope:
 | **Auth** | `POST /auth/otp/verify` | Public (atomic lock) | Verify OTP, prevent replay/races, return Cognito tokens + profile |
 | **Auth** | `POST /auth/refresh` | Refresh token | Refresh session tokens via `REFRESH_TOKEN_AUTH` |
 | **Auth** | `GET /me` | Any authenticated | Return verified user profile & server-enforced role |
-| **Doctors** | `GET /doctors?q=&specialty=&cursor=&limit=` | Any authenticated | Paginated search/filter of doctors |
-| **Doctors** | `GET /doctors/:doctorId/slots?date=` | Any authenticated | Available appointment slots for a date |
-| **Doctors** | `POST /doctor/slots` | `DOCTOR` (own) / `ADMIN` | Create or update availability slots |
+| **Doctors** | `GET /doctors?q=&specialty=&cursor=&limit=` | Any authenticated | Paginated search/filter of `APPROVED` doctors only |
+| **Doctors** | `GET /doctors/:doctorId/slots?date=` | Any authenticated | Available slots for an `APPROVED` doctor on a valid date |
+| **Doctors** | `POST /doctor/slots` | Approved `DOCTOR` (own only) | Create slot (`Asia/Kolkata` working hours, no past/overlap via `SCHEDULE_LOCK` transaction) |
+| **Doctors** | `DELETE /doctor/slots/:date/:startTime` | Approved `DOCTOR` (own only) | Delete `AVAILABLE` slot (`409` if `BOOKED`) |
+| **Admin** | `POST /admin/doctors` | `ADMIN` only (`403` else) | Onboard doctor account + profile (`PENDING_APPROVAL` or `APPROVED`) |
+| **Admin** | `GET /admin/doctors?status=&cursor=&limit=` | `ADMIN` only (`403` else) | List all doctors including `PENDING_APPROVAL` and `SUSPENDED` |
+| **Admin** | `PATCH /admin/doctors/:doctorId/approval` | `ADMIN` only (`403` else) | Transactional approval/suspension across `DOCTOR#` + `USER#` with Cognito sync compensation |
+| **Admin** | `POST /admin/doctors/reconcile-sync` | `ADMIN` only (`403` else) | Retry pending Cognito group sync reconciliation tasks |
 | **Appointments** | `GET /appointments?status=&q=&from=&to=&cursor=&limit=` | Role-scoped | Paginated, searchable, filterable CRUD list |
 | **Appointments** | `POST /appointments` | `PATIENT` | Book appointment (supports `Idempotency-Key` for offline sync) |
 | **Appointments** | `GET /appointments/:apptId` | Owner / Assigned / `ADMIN` | Appointment details |

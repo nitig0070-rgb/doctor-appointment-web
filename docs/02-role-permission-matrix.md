@@ -43,7 +43,7 @@ Because the assignment PDF uses a shared rubric across Problems A, B, and C (`Ad
 | Register via Email OTP | Public (creates `PATIENT` only) | No (Admin approved) | No (Provisioned) | Self-registration never accepts a `role` field; always assigns `PATIENT`. |
 | Login via Email OTP | Yes | Yes | Yes | Same Cognito pool + Custom Auth OTP flow. |
 | Browse & search doctors + open slots | Yes | Yes | Yes | Public or authenticated read; no sensitive patient PII. |
-| Manage doctor availability slots | **403** | **Own slots only** | Yes | Lambda checks `doctorId === caller.doctorId` unless `ADMIN`. |
+| Manage doctor availability slots | **403** | **Own slots only (`APPROVED` doctor)** | **403** (slots managed by doctor) | Lambda enforces `approvalStatus === "APPROVED"` in DynamoDB + `doctorId === caller.doctorId`, and uses `SCHEDULE_LOCK` transactions for overlap safety. |
 | Book an appointment | **Own account only** | **403** | **403** | `patientId` derived strictly from verified JWT `sub`. |
 | List / search / filter appointments | **Own appointments only** | **Assigned appointments only** | **All appointments (paginated)** | Server-side query scoping prevents horizontal privilege escalation. |
 | Confirm / Reject appointment | **403** | **Assigned appointments only** | Yes (override) | Doctor can only transition `PENDING -> CONFIRMED/REJECTED` for own appointments. |

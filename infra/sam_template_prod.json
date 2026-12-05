@@ -457,6 +457,7 @@
                 "Action": [
                   "cognito-idp:AdminCreateUser",
                   "cognito-idp:AdminAddUserToGroup",
+                  "cognito-idp:AdminRemoveUserFromGroup",
                   "cognito-idp:AdminGetUser"
                 ],
                 "Resource": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }

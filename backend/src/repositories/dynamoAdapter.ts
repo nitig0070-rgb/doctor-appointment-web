@@ -71,6 +71,14 @@ export type TransactOperation =
         expressionAttributeNames?: Record<string, string>;
         expressionAttributeValues?: Record<string, unknown>;
       };
+    }
+  | {
+      delete: {
+        key: { PK: string; SK: string };
+        conditionExpression?: string;
+        expressionAttributeNames?: Record<string, string>;
+        expressionAttributeValues?: Record<string, unknown>;
+      };
     };
 
 export interface DynamoDbAdapter {
@@ -298,6 +306,17 @@ export class AwsDynamoDbAdapter implements DynamoDbAdapter {
                 ConditionExpression: op.put.conditionExpression,
                 ExpressionAttributeNames: op.put.expressionAttributeNames,
                 ExpressionAttributeValues: op.put.expressionAttributeValues,
+              },
+            };
+          }
+          if ("delete" in op) {
+            return {
+              Delete: {
+                TableName: this.tableName,
+                Key: op.delete.key,
+                ConditionExpression: op.delete.conditionExpression,
+                ExpressionAttributeNames: op.delete.expressionAttributeNames,
+                ExpressionAttributeValues: op.delete.expressionAttributeValues,
               },
             };
           }

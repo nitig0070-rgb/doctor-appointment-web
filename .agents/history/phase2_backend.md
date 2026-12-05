@@ -30,9 +30,30 @@
 
 ---
 
-## Increment 3 — Cognito Email Verification & Passwordless OTP Authentication (Implemented, Pending Review)
+## Increment 3 — Cognito Email Verification & Passwordless OTP Authentication (Committed & Pushed)
+- **Commits Pushed to `origin/main` (`doctor-appointment-web`):**
+  1. `fa87d3f` — `infra(sam): decouple trigger env vars, add Cognito invoke permissions, and add session key parameter`
+  2. `c4731bb` — `feat(auth): implement Cognito SignUp/ConfirmSignUp, CUSTOM_AUTH OTP triggers, encrypted sessions, and /me routes`
+  3. `c803890` — `test(auth): add OTP crypto, Cognito trigger, SDK provider, and end-to-end auth tests with updated docs`
+- **Cumulative Meaningful Commits (Both Repos):** `14` (`doctor-appointment-web`) + `6` (`doctor-appointment-mobile`) = **20 commits**.
 
-### Architecture & Security Decisions
+---
+
+## Increment 4 — Doctors, Admin Approval & Availability Slots (Implemented, Pending Review)
+
+### Key Architectural & Concurrency Decisions
+1. **Atomic Schedule-Version Locking (`src/repositories/doctorRepository.ts`):**
+   - Both `createSlotWithScheduleLock` and `deleteSlotWithScheduleLock` read the strongly consistent base table (`PK = DOCTOR#<doctorId>`) and atomically mutate `SLOT#<date>#<HH:MM>` alongside `SCHEDULE_LOCK#<date>` (`scheduleVersion` CAS check) inside `TransactWriteItems` (supporting transactional `Put`, `Update`, and `Delete`).
+   - Concurrent overlapping or duplicate slots fail atomically (`409 CONFLICT`), while non-overlapping concurrent slots on the same date safely retry on the incremented `scheduleVersion`.
+2. **Idempotent Onboarding & Transactional Admin Approval (`src/services/doctorService.ts`):**
+   - New doctor accounts default to `PENDING_APPROVAL` and onboard idempotently across Cognito (`AdminCreateUser` / `UsernameExistsException` lookup) and DynamoDB (`TransactWriteItems` on `USER#` + `DOCTOR#`).
+   - Approvals sync Cognito `DOCTOR` group with bounded retry first, then atomically update `DOCTOR#` + `USER#` via `TransactWriteItems` (with compensating `AdminRemoveUserFromGroup` and durable `COGNITO_SYNC#PENDING` task persistence on failure).
+   - Suspensions update DynamoDB `SUSPENDED` via `TransactWriteItems` first (immediately blocking access), then remove Cognito group with durable pending-sync fallback + `POST /admin/doctors/reconcile-sync`.
+   - `requireApprovedDoctor` always validates DynamoDB `approvalStatus === "APPROVED"`, keeping DynamoDB as the source of truth during partial transitions.
+3. **Clinic Timezone & Increment 5 Slot Contracts (`src/utils/time.ts`):**
+   - Enforces `Asia/Kolkata` (`+05:30`) consistently with injected clock (`nowSeconds`), working hours `08:00–20:00`, `15–120` min durations in `15`-min increments, strict calendar date validation, and `reserveSlotAtomically` / `releaseSlotAtomically` version-checked contracts.
+
+### Architecture & Security Decisions (Increment 3)
 1. **Strict Flow Separation:**
    - **Registration:** `POST /auth/register` (`SignUp`) → email verification code → `POST /auth/register/confirm` (`ConfirmSignUp` + server-side `PATIENT` group assignment) + `POST /auth/register/resend` (`ResendConfirmationCode` with 60s cooldown). `PreSignUp` explicitly keeps `autoConfirmUser = false` and `autoVerifyEmail = false`.
    - **Login:** `POST /auth/otp/request` (`CUSTOM_AUTH`) → `POST /auth/otp/verify` (`RespondToAuthChallenge`) + `POST /auth/refresh` + `GET /me`. `CUSTOM_AUTH` is never initiated for unconfirmed or nonexistent accounts while returning uniform `200` responses to block user enumeration.
