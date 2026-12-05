@@ -19,8 +19,9 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | **Doctor Date Schedule Lock** | `DOCTOR#<doctorId>` | `SCHEDULE_LOCK#<YYYY-MM-DD>` | — | — | — | — |
 | **Doctor Slot** | `DOCTOR#<doctorId>` | `SLOT#<YYYY-MM-DD>#<HH:MM>` | `SLOTS#<YYYY-MM-DD>` | `DOCTOR#<doctorId>#<HH:MM>` | — | — |
 | **Pending Cognito Sync Task** | `COGNITO_SYNC#PENDING` | `TASK#<createdAt>#<taskId>` | — | — | — | — |
-| **Appointment (Main)** | `APPT#<apptId>` | `META` | `APPTS#ALL` | `DATE#<createdAt>#<apptId>` | `PATIENT#<patientId>` | `DATE#<slotDate>#<apptId>` |
-| **Appointment (Doctor Index)** | `DOCTOR#<doctorId>` | `APPT#<slotDate>#<apptId>` | `APPTS#STATUS#<status>` | `DATE#<slotDate>#<apptId>` | — | — |
+| **Appointment (Main)** | `APPT#<apptId>` | `META` | `APPTS#ALL` | `DATE#<slotDate>#<createdAt>#<apptId>` | `PATIENT#<patientId>` | `DATE#<slotDate>#<apptId>` |
+| **Appointment (Doctor Index)** | `DOCTOR#<doctorId>` | `APPT#<slotDate>#<apptId>` | — | — | — | — |
+| **Appointment (Status Index)** | `APPT_STATUS#<status>` | `DATE#<slotDate>#<apptId>` | — | — | — | — |
 | **Medical Report Metadata** | `APPT#<apptId>` | `REPORT#<reportId>` | `PATIENT_REPORTS#<patientId>` | `CREATED#<createdAt>#<reportId>` | — | — |
 | **Prescription** | `APPT#<apptId>` | `PRESCRIPTION#<rxId>` | `PATIENT_RX#<patientId>` | `CREATED#<createdAt>#<rxId>` | — | — |
 | **Payment / Refund** | `APPT#<apptId>` | `PAYMENT#<paymentId>` | `PAYMENTS#ALL` | `CREATED#<createdAt>#<paymentId>` | `RAZORPAY#<razorpayOrderId>` | `META` |
@@ -32,11 +33,21 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | **Rate-Limit Bucket** | `RATELIMIT#<scope>#<key>` | `WINDOW#<minuteEpoch>` | (uses `ttl`) | — | — | — |
 | **WebSocket Connection** | `WS#<connectionId>` | `META` | `WS_USER#<userId>` | `CONN#<connectionId>` | (uses `ttl`) | — |
 
-### 1,000+ Record Pagination, Search & Filter Strategy
-- Queries use DynamoDB `Query` with `Limit` (default 20, max 50) + opaque base64url-encoded `ExclusiveStartKey` cursor (never unbounded `Scan`).
-- `GSI1PK = "APPTS#ALL"` and `GSI1PK = "APPTS#STATUS#<status>"` support O(page_size) retrieval across 1,000+ records.
-- Normalized lowercase attributes (`searchText`, `doctorNameLower`, `patientNameLower`, `specialtyLower`) allow safe `FilterExpression` matching with parameterized `ExpressionAttributeValues` (zero raw SQL / injection risk).
-- Seed script (`backend/scripts/seed.ts`) generates **>= 1,000 realistic synthetic appointments** plus doctors, slots, reports metadata, prescriptions, payments, and audit logs.
+### 1,000+ Record Pagination, Search, Filter & GSI Consistency Strategy
+- Queries use DynamoDB `Query` with `Limit` (default 20, max 50) + opaque base64url-encoded `ExclusiveStartKey` / `LastEvaluatedKey` cursor (never unbounded `Scan` or in-memory slicing).
+- Because DynamoDB evaluates `Limit` items *before* applying `FilterExpression`, when filters (`q`, `from`/`to`, or secondary status filters) return fewer than `limit` matches while `LastEvaluatedKey` is still defined, the repository issues subsequent `Query` calls with `limit = remainingNeeded` and `ExclusiveStartKey = lastEvaluatedKey` (up to `MAX_QUERY_PAGES` per request). This ensures zero skipped records; if the page budget is exhausted before `limit` matches are found, it returns `{ items, nextCursor, hasMore: true, pageBudgetExhausted: true }` so the caller resumes from the exact `LastEvaluatedKey`.
+- **Three unambiguous appointment access paths:**
+  1. `APPT#<apptId> / META` (`GSI1PK = "APPTS#ALL"`, `GSI2PK = "PATIENT#<patientId>"`): Admin global paginated view and Patient own appointments.
+  2. `PK = APPT_STATUS#<status>, SK = DATE#<slotDate>#<apptId>`: Dedicated status-based Admin partition, atomically updated (`Delete` old status + `Put` new status) inside `TransactWriteItems`.
+  3. `PK = DOCTOR#<doctorId>, SK = APPT#<slotDate>#<apptId>`: Strongly consistent base-table partition for Doctor assigned appointments.
+- **Daily vs. Status Counter Semantics:**
+  - `STATS#DAILY` (`PK = STATS#DAILY, SK = DATE#<YYYY-MM-DD>`) tracks **appointment creation volume** (`bookedCount`) and increments **only** when a new appointment is created—never changing on Confirm/Complete/Reject/Cancel.
+  - `STATS#STATUS` (`PK = STATS#STATUS, SK = STATUS#<status>`) tracks live status-wise counts, atomically decrementing `oldStatus` and incrementing `newStatus` on every state transition.
+- **GSI Eventual Consistency Note:** Updating base items in `TransactWriteItems` is atomic across base keys, but `GSI1` (`APPTS#ALL`) and `GSI2` (`PATIENT#<patientId>`) remain **eventually consistent**. Therefore:
+  - Single-item reads (`GET /appointments/:apptId`), authorization checks, and all state transitions always read strongly consistent base-table keys (`APPT#<id> / META`, `DOCTOR#<id> / SLOT#...`).
+  - Mutation responses return the authoritative base-table item immediately so clients do not depend on GSI propagation lag.
+  - Admin status-filtered queries that fall back to `GSI1` verify projected `status` against `FilterExpression` to prevent stale-status leakage during propagation windows.
+- **Deterministic Idempotent Seeding (`backend/scripts/seed.ts`):** Inserts **>= 1,050** deterministic synthetic appointments using bounded per-appointment 3-item transactions (`APPT#`, `DOCTOR#/APPT#`, `APPT_STATUS#` with `attribute_not_exists(PK)` — never repeating `STATS#` keys inside one transaction). Inspects `TransactionCanceledException` `CancellationReasons` (`ConditionalCheckFailed` skips idempotently; non-duplicate failures fail loudly) and increments `STATS#DAILY` / `STATS#STATUS` strictly by the exact count of newly inserted records.
 
 ---
 

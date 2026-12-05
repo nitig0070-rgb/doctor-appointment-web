@@ -39,9 +39,30 @@
 
 ---
 
-## Increment 4 — Doctors, Admin Approval & Availability Slots (Implemented, Pending Review)
+## Increment 4 — Doctors, Admin Approval & Availability Slots (Committed & Pushed)
+- **Commits Pushed to `origin/main` (`doctor-appointment-web`):**
+  1. `95d0853` — `feat(doctors): implement Admin doctor approval, IST schedule locking, slot routes, and Cognito sync reconciliation`
+  2. `d55112c` — `test(doctors): add slot validation, concurrency race, approval compensation, and RBAC tests`
+- **Cumulative Meaningful Commits (Both Repos):** `16` (`doctor-appointment-web`) + `6` (`doctor-appointment-mobile`) = **22 commits**.
 
-### Key Architectural & Concurrency Decisions
+---
+
+## Increment 5 — Appointments CRUD, Confirm/Reject & 1,050-Record Seed (Implemented, Pending Review)
+
+### Key Transaction, Consistency & Pagination Decisions
+1. **Unambiguous Index Items & GSI Eventual Consistency:**
+   - Main item `APPT#<apptId>/META` (`GSI1PK=APPTS#ALL`, `GSI2PK=PATIENT#<patientId>`), dedicated Doctor item `DOCTOR#<doctorId>/APPT#<date>#<apptId>`, and dedicated Status item `APPT_STATUS#<status>/DATE#<date>#<apptId>`.
+   - `GSI1`/`GSI2` are documented and handled as eventually consistent; authorization, state transitions, and single-item reads use strongly consistent base keys (`APPT#`, `DOCTOR#`), while mutations return authoritative base records directly.
+2. **Conflict-Free Transaction Composition (`TransactWriteItems`):**
+   - **Booking (7 distinct keys):** `SCHEDULE_LOCK#<date>` (single `scheduleVersion` bump) + `SLOT#<date>#<startTime>` (`#st = :available AND #ver = :expectedSlotVer`) + `APPT#<id>/META` + `DOCTOR#<id>/APPT#...` + `APPT_STATUS#PENDING` + `STATS#DAILY` (`bookedCount +1`, creation volume only) + `STATS#STATUS#PENDING` (`+1`).
+   - **Reject/Cancel with Slot Release (8 distinct keys):** `SCHEDULE_LOCK#<date>` (single `scheduleVersion` bump) + `SLOT#` (`#st = :booked AND #appt = :apptId AND #ver = :slotVer`) + `APPT#/META` (`#st = :expected AND #ver = :ver`) + `DOCTOR#/APPT#` + `Delete APPT_STATUS#<old>` + `Put APPT_STATUS#<new>` + `STATS#STATUS#<old>` (`-1`) + `STATS#STATUS#<new>` (`+1`). `STATS#DAILY` is untouched.
+   - **Confirm/Complete (6 distinct keys):** Same items as Reject/Cancel excluding `SCHEDULE_LOCK#` and `SLOT#` (`STATS#DAILY` untouched).
+   - Zero duplicate `(PK, SK)` keys inside any `TransactWriteItems` call.
+3. **True Cursor Pagination & Bounded Idempotent Seed:**
+   - `InMemoryDynamoDbAdapter.query` evaluates `Limit` candidates *before* filtering (matching real DynamoDB semantics). `queryWithFilterPagination` requests `limit = remainingNeeded` across pages (`ExclusiveStartKey` / `LastEvaluatedKey`), returning `{ items, nextCursor, hasMore, pageBudgetExhausted }` with zero skipped records and zero in-memory full-table slicing.
+   - `seedAppointmentsDataset` inserts 1,050 deterministic records via bounded per-appointment 3-item `TransactWriteItems` (`APPT#`, `DOCTOR#/APPT#`, `APPT_STATUS#`) without repeating `STATS#` keys; inspects `TransactionCanceledException` `CancellationReasons` (`ConditionalCheckFailed` skips idempotently; other errors throw), and applies tallied `STATS#DAILY` / `STATS#STATUS` increments only for newly inserted records.
+
+### Key Architectural & Concurrency Decisions (Increment 4)
 1. **Atomic Schedule-Version Locking (`src/repositories/doctorRepository.ts`):**
    - Both `createSlotWithScheduleLock` and `deleteSlotWithScheduleLock` read the strongly consistent base table (`PK = DOCTOR#<doctorId>`) and atomically mutate `SLOT#<date>#<HH:MM>` alongside `SCHEDULE_LOCK#<date>` (`scheduleVersion` CAS check) inside `TransactWriteItems` (supporting transactional `Put`, `Update`, and `Delete`).
    - Concurrent overlapping or duplicate slots fail atomically (`409 CONFLICT`), while non-overlapping concurrent slots on the same date safely retry on the incremented `scheduleVersion`.

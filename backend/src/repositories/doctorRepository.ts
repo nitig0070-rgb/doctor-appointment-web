@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   buildSafeUpdateExpression,
-  decodeCursor,
-  encodeCursor,
+  queryWithFilterPagination,
   type DynamoDbAdapter,
   type DynamoItem,
   type TransactOperation,
@@ -176,7 +175,6 @@ export class DoctorRepository {
     cursor?: string;
   }): Promise<{ items: DoctorProfileRecord[]; nextCursor?: string }> {
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
-    const exclusiveStartKey = decodeCursor(params.cursor);
 
     const names: Record<string, string> = {};
     const values: Record<string, unknown> = { ":pk": "DOCTORS" };
@@ -204,7 +202,7 @@ export class DoctorRepository {
       filterClauses.push("contains(#st, :q)");
     }
 
-    const res = await this.db.query<DoctorProfileRecord>({
+    const res = await queryWithFilterPagination<DoctorProfileRecord>(this.db, {
       indexName: "GSI1",
       keyConditionExpression: "GSI1PK = :pk",
       ...(filterClauses.length > 0
@@ -215,12 +213,12 @@ export class DoctorRepository {
         : {}),
       expressionAttributeValues: values,
       limit,
-      exclusiveStartKey,
+      cursor: params.cursor,
     });
 
     return {
       items: res.items,
-      nextCursor: encodeCursor(res.lastEvaluatedKey),
+      nextCursor: res.nextCursor,
     };
   }
 

@@ -191,6 +191,58 @@ export function buildSafeUpdateExpression(
   };
 }
 
+export async function queryWithFilterPagination<T extends DynamoItem = DynamoItem>(
+  db: DynamoDbAdapter,
+  options: Omit<QueryOptions, "limit" | "exclusiveStartKey"> & {
+    limit: number;
+    cursor?: string;
+    maxPages?: number;
+  }
+): Promise<{
+  items: T[];
+  nextCursor?: string;
+  hasMore: boolean;
+  pageBudgetExhausted: boolean;
+}> {
+  const targetLimit = Math.min(Math.max(options.limit, 1), 50);
+  const maxPages = Math.max(options.maxPages ?? 20, 1);
+  let exclusiveStartKey = decodeCursor(options.cursor);
+  const collected: T[] = [];
+  let pagesFetched = 0;
+
+  while (collected.length < targetLimit && pagesFetched < maxPages) {
+    const remainingNeeded = targetLimit - collected.length;
+    const res = await db.query<T>({
+      indexName: options.indexName,
+      keyConditionExpression: options.keyConditionExpression,
+      expressionAttributeNames: options.expressionAttributeNames,
+      expressionAttributeValues: options.expressionAttributeValues,
+      filterExpression: options.filterExpression,
+      scanIndexForward: options.scanIndexForward,
+      limit: remainingNeeded,
+      exclusiveStartKey,
+    });
+
+    collected.push(...res.items);
+    exclusiveStartKey = res.lastEvaluatedKey;
+    pagesFetched += 1;
+
+    if (!exclusiveStartKey) {
+      break;
+    }
+  }
+
+  const hasMore = Boolean(exclusiveStartKey);
+  const pageBudgetExhausted = hasMore && collected.length < targetLimit;
+
+  return {
+    items: collected,
+    nextCursor: encodeCursor(exclusiveStartKey),
+    hasMore,
+    pageBudgetExhausted,
+  };
+}
+
 export class AwsDynamoDbAdapter implements DynamoDbAdapter {
   private readonly docClient: Pick<DynamoDBDocumentClient, "send">;
   private readonly tableName: string;
@@ -295,43 +347,59 @@ export class AwsDynamoDbAdapter implements DynamoDbAdapter {
   }
 
   async transactWrite(operations: TransactOperation[]): Promise<void> {
-    await this.docClient.send(
-      new TransactWriteCommand({
-        TransactItems: operations.map((op) => {
-          if ("put" in op) {
+    try {
+      await this.docClient.send(
+        new TransactWriteCommand({
+          TransactItems: operations.map((op) => {
+            if ("put" in op) {
+              return {
+                Put: {
+                  TableName: this.tableName,
+                  Item: op.put.item,
+                  ConditionExpression: op.put.conditionExpression,
+                  ExpressionAttributeNames: op.put.expressionAttributeNames,
+                  ExpressionAttributeValues: op.put.expressionAttributeValues,
+                },
+              };
+            }
+            if ("delete" in op) {
+              return {
+                Delete: {
+                  TableName: this.tableName,
+                  Key: op.delete.key,
+                  ConditionExpression: op.delete.conditionExpression,
+                  ExpressionAttributeNames: op.delete.expressionAttributeNames,
+                  ExpressionAttributeValues: op.delete.expressionAttributeValues,
+                },
+              };
+            }
             return {
-              Put: {
+              Update: {
                 TableName: this.tableName,
-                Item: op.put.item,
-                ConditionExpression: op.put.conditionExpression,
-                ExpressionAttributeNames: op.put.expressionAttributeNames,
-                ExpressionAttributeValues: op.put.expressionAttributeValues,
+                Key: op.update.key,
+                UpdateExpression: op.update.updateExpression,
+                ConditionExpression: op.update.conditionExpression,
+                ExpressionAttributeNames: op.update.expressionAttributeNames,
+                ExpressionAttributeValues: op.update.expressionAttributeValues,
               },
             };
-          }
-          if ("delete" in op) {
-            return {
-              Delete: {
-                TableName: this.tableName,
-                Key: op.delete.key,
-                ConditionExpression: op.delete.conditionExpression,
-                ExpressionAttributeNames: op.delete.expressionAttributeNames,
-                ExpressionAttributeValues: op.delete.expressionAttributeValues,
-              },
-            };
-          }
-          return {
-            Update: {
-              TableName: this.tableName,
-              Key: op.update.key,
-              UpdateExpression: op.update.updateExpression,
-              ConditionExpression: op.update.conditionExpression,
-              ExpressionAttributeNames: op.update.expressionAttributeNames,
-              ExpressionAttributeValues: op.update.expressionAttributeValues,
-            },
-          };
-        }),
-      })
-    );
+          }),
+        })
+      );
+    } catch (err) {
+      const awsErr = err as {
+        name?: string;
+        CancellationReasons?: Array<{ Code?: string; Message?: string }>;
+      };
+      if (awsErr?.name === "TransactionCanceledException") {
+        const cancellationReasons = (awsErr.CancellationReasons ?? []).map(
+          (r) => r.Code ?? "None"
+        );
+        throw new AppError(409, "CONFLICT", "TransactionCanceledException", {
+          cancellationReasons,
+        });
+      }
+      throw err;
+    }
   }
 }
