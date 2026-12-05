@@ -13,6 +13,8 @@ const envSchema = z.object({
   RAZORPAY_KEY_ID: z.string().optional().default(""),
   RAZORPAY_KEY_SECRET: z.string().optional().default(""),
   OTP_HMAC_SECRET: z.string().optional().default(""),
+  SESSION_ENCRYPTION_KEY: z.string().optional().default(""),
+  APP_SECRETS_ARN: z.string().optional().default(""),
   WEBSOCKET_ENDPOINT: z.string().optional().default(""),
 });
 

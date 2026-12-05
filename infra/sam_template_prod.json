@@ -20,15 +20,9 @@
       "Type": "String",
       "Default": "rzp_test_placeholder"
     },
-    "RazorpayKeySecretParam": {
-      "Type": "AWS::SSM::Parameter::Value<String>",
-      "Default": "/doctor-appointment/prod/razorpay-key-secret",
-      "NoEcho": true
-    },
-    "OtpHmacSecretParam": {
-      "Type": "AWS::SSM::Parameter::Value<String>",
-      "Default": "/doctor-appointment/prod/otp-hmac-secret",
-      "NoEcho": true
+    "AppSecretsArn": {
+      "Type": "String",
+      "Description": "ARN of KMS-encrypted AWS Secrets Manager secret holding razorpayKeySecret, otpHmacSecret, and sessionEncryptionKey"
     }
   },
   "Globals": {
@@ -40,18 +34,31 @@
       "Tracing": "Active",
       "Environment": {
         "Variables": {
-          "NODE_OPTIONS": "--enable-source-maps",
-          "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
-          "REPORTS_BUCKET_NAME": { "Ref": "MedicalReportsBucket" },
-          "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
-          "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
-          "SES_FROM_EMAIL": { "Ref": "SesFromEmail" },
-          "ALLOWED_CORS_ORIGIN": { "Ref": "AllowedCorsOrigin" }
+          "NODE_OPTIONS": "--enable-source-maps"
         }
       }
     }
   },
   "Resources": {
+    "ApplicationKmsKey": {
+      "Type": "AWS::KMS::Key",
+      "Properties": {
+        "Description": "Customer-managed KMS key for Doctor Appointment secrets and Lambda environment encryption",
+        "EnableKeyRotation": true,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "EnableRootAccountPermissions",
+              "Effect": "Allow",
+              "Principal": { "AWS": { "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:root" } },
+              "Action": "kms:*",
+              "Resource": "*"
+            }
+          ]
+        }
+      }
+    },
     "DoctorAppointmentTable": {
       "Type": "AWS::DynamoDB::Table",
       "Properties": {
@@ -282,6 +289,15 @@
         "Handler": "handlers/cognito/preSignUp.handler"
       }
     },
+    "CognitoPreSignUpInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Ref": "CognitoPreSignUpFunction" },
+        "Principal": "cognito-idp.amazonaws.com",
+        "SourceArn": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }
+      }
+    },
     "CognitoDefineAuthChallengeFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
@@ -289,14 +305,25 @@
         "Handler": "handlers/cognito/defineAuthChallenge.handler"
       }
     },
+    "CognitoDefineAuthChallengeInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Ref": "CognitoDefineAuthChallengeFunction" },
+        "Principal": "cognito-idp.amazonaws.com",
+        "SourceArn": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }
+      }
+    },
     "CognitoCreateAuthChallengeFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
         "CodeUri": "../backend/dist/",
         "Handler": "handlers/cognito/createAuthChallenge.handler",
+        "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
           "Variables": {
-            "OTP_HMAC_SECRET": { "Ref": "OtpHmacSecretParam" }
+            "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
+            "SES_FROM_EMAIL": { "Ref": "SesFromEmail" }
           }
         },
         "Policies": [
@@ -304,8 +331,31 @@
             "SESCrudPolicy": {
               "IdentityName": { "Ref": "SesFromEmail" }
             }
+          },
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": { "Ref": "AppSecretsArn" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["kms:Decrypt"],
+                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+              }
+            ]
           }
         ]
+      }
+    },
+    "CognitoCreateAuthChallengeInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Ref": "CognitoCreateAuthChallengeFunction" },
+        "Principal": "cognito-idp.amazonaws.com",
+        "SourceArn": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }
       }
     },
     "CognitoVerifyAuthChallengeFunction": {
@@ -313,11 +363,37 @@
       "Properties": {
         "CodeUri": "../backend/dist/",
         "Handler": "handlers/cognito/verifyAuthChallenge.handler",
+        "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
           "Variables": {
-            "OTP_HMAC_SECRET": { "Ref": "OtpHmacSecretParam" }
+            "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" }
           }
-        }
+        },
+        "Policies": [
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": { "Ref": "AppSecretsArn" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["kms:Decrypt"],
+                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "CognitoVerifyAuthChallengeInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Ref": "CognitoVerifyAuthChallengeFunction" },
+        "Principal": "cognito-idp.amazonaws.com",
+        "SourceArn": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }
       }
     },
     "RestApiRouterFunction": {
@@ -325,10 +401,17 @@
       "Properties": {
         "CodeUri": "../backend/dist/",
         "Handler": "handlers/restRouter.handler",
+        "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
           "Variables": {
+            "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
+            "REPORTS_BUCKET_NAME": { "Ref": "MedicalReportsBucket" },
+            "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
+            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+            "SES_FROM_EMAIL": { "Ref": "SesFromEmail" },
+            "ALLOWED_CORS_ORIGIN": { "Ref": "AllowedCorsOrigin" },
+            "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
             "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" },
-            "RAZORPAY_KEY_SECRET": { "Ref": "RazorpayKeySecretParam" },
             "WEBSOCKET_ENDPOINT": {
               "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
             }
@@ -342,6 +425,16 @@
           },
           {
             "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": { "Ref": "AppSecretsArn" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["kms:Decrypt"],
+                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+              },
               {
                 "Effect": "Allow",
                 "Action": ["s3:PutObject", "s3:GetObject", "s3:HeadObject"],
@@ -388,6 +481,13 @@
       "Properties": {
         "CodeUri": "../backend/dist/",
         "Handler": "handlers/websocket.handler",
+        "Environment": {
+          "Variables": {
+            "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
+            "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
+            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" }
+          }
+        },
         "Policies": [
           {
             "DynamoDBCrudPolicy": {

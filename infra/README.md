@@ -16,10 +16,9 @@ Run structural and security validation tests from `backend/`:
 npm run test
 ```
 
-## Deployment (Requires AWS Account + SAM CLI + SSM Secrets)
-Do **not** store secrets in Git. Provision SSM parameters before deploying:
-- `/doctor-appointment/prod/razorpay-key-secret`
-- `/doctor-appointment/prod/otp-hmac-secret`
+## Deployment (Requires AWS Account + SAM CLI + KMS-Encrypted Secrets Manager)
+Do **not** store secrets in Git or plaintext SSM String parameters. Provision a KMS-encrypted AWS Secrets Manager secret (containing `razorpayKeySecret`, `otpHmacSecret`, `sessionEncryptionKey`) using `ApplicationKmsKey` and pass its ARN as `AppSecretsArn` before deploying:
+- Lambdas read secrets via IAM-scoped `secretsmanager:GetSecretValue` + `kms:Decrypt` with `KmsKeyArn` enabled on Lambda environment configuration (never relying on CloudFormation `NoEcho` alone).
 
 Then build backend and deploy with SAM:
 ```bash
