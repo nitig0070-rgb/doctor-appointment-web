@@ -1,0 +1,427 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Transform": "AWS::Serverless-2016-10-31",
+  "Description": "Cybernetics Doctor Appointment + Report System — Serverless AWS Infrastructure (No EC2)",
+  "Parameters": {
+    "StageName": {
+      "Type": "String",
+      "Default": "prod",
+      "AllowedValues": ["dev", "staging", "prod"]
+    },
+    "AllowedCorsOrigin": {
+      "Type": "String",
+      "Default": "https://doctor-appointment.example.com"
+    },
+    "SesFromEmail": {
+      "Type": "String",
+      "Default": "noreply@example.com"
+    },
+    "RazorpayKeyId": {
+      "Type": "String",
+      "Default": "rzp_test_placeholder"
+    },
+    "RazorpayKeySecretParam": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/doctor-appointment/prod/razorpay-key-secret",
+      "NoEcho": true
+    },
+    "OtpHmacSecretParam": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/doctor-appointment/prod/otp-hmac-secret",
+      "NoEcho": true
+    }
+  },
+  "Globals": {
+    "Function": {
+      "Runtime": "nodejs22.x",
+      "Timeout": 15,
+      "MemorySize": 256,
+      "Architectures": ["arm64"],
+      "Tracing": "Active",
+      "Environment": {
+        "Variables": {
+          "NODE_OPTIONS": "--enable-source-maps",
+          "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
+          "REPORTS_BUCKET_NAME": { "Ref": "MedicalReportsBucket" },
+          "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
+          "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+          "SES_FROM_EMAIL": { "Ref": "SesFromEmail" },
+          "ALLOWED_CORS_ORIGIN": { "Ref": "AllowedCorsOrigin" }
+        }
+      }
+    }
+  },
+  "Resources": {
+    "DoctorAppointmentTable": {
+      "Type": "AWS::DynamoDB::Table",
+      "Properties": {
+        "TableName": { "Fn::Sub": "DoctorAppointmentTable-${StageName}" },
+        "BillingMode": "PAY_PER_REQUEST",
+        "SSESpecification": {
+          "SSEEnabled": true
+        },
+        "AttributeDefinitions": [
+          { "AttributeName": "PK", "AttributeType": "S" },
+          { "AttributeName": "SK", "AttributeType": "S" },
+          { "AttributeName": "GSI1PK", "AttributeType": "S" },
+          { "AttributeName": "GSI1SK", "AttributeType": "S" },
+          { "AttributeName": "GSI2PK", "AttributeType": "S" },
+          { "AttributeName": "GSI2SK", "AttributeType": "S" }
+        ],
+        "KeySchema": [
+          { "AttributeName": "PK", "KeyType": "HASH" },
+          { "AttributeName": "SK", "KeyType": "RANGE" }
+        ],
+        "GlobalSecondaryIndexes": [
+          {
+            "IndexName": "GSI1",
+            "KeySchema": [
+              { "AttributeName": "GSI1PK", "KeyType": "HASH" },
+              { "AttributeName": "GSI1SK", "KeyType": "RANGE" }
+            ],
+            "Projection": { "ProjectionType": "ALL" }
+          },
+          {
+            "IndexName": "GSI2",
+            "KeySchema": [
+              { "AttributeName": "GSI2PK", "KeyType": "HASH" },
+              { "AttributeName": "GSI2SK", "KeyType": "RANGE" }
+            ],
+            "Projection": { "ProjectionType": "ALL" }
+          }
+        ],
+        "TimeToLiveSpecification": {
+          "AttributeName": "ttl",
+          "Enabled": true
+        }
+      }
+    },
+    "MedicalReportsBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "cspl-doctor-reports-${StageName}-${AWS::AccountId}-${AWS::Region}"
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "CorsConfiguration": {
+          "CorsRules": [
+            {
+              "AllowedOrigins": [{ "Ref": "AllowedCorsOrigin" }],
+              "AllowedMethods": ["PUT", "GET", "HEAD"],
+              "AllowedHeaders": ["Content-Type", "Content-Length", "x-amz-server-side-encryption"],
+              "MaxAge": 300
+            }
+          ]
+        }
+      }
+    },
+    "MedicalReportsBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": { "Ref": "MedicalReportsBucket" },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                { "Fn::GetAtt": ["MedicalReportsBucket", "Arn"] },
+                { "Fn::Sub": "${MedicalReportsBucket.Arn}/*" }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "DoctorAppointmentUserPool": {
+      "Type": "AWS::Cognito::UserPool",
+      "Properties": {
+        "UserPoolName": { "Fn::Sub": "DoctorAppointmentUsers-${StageName}" },
+        "UsernameAttributes": ["email"],
+        "AutoVerifiedAttributes": ["email"],
+        "Policies": {
+          "PasswordPolicy": {
+            "MinimumLength": 12,
+            "RequireLowercase": true,
+            "RequireNumbers": true,
+            "RequireSymbols": true,
+            "RequireUppercase": true
+          }
+        },
+        "Schema": [
+          {
+            "Name": "email",
+            "AttributeDataType": "String",
+            "Mutable": true,
+            "Required": true
+          },
+          {
+            "Name": "name",
+            "AttributeDataType": "String",
+            "Mutable": true,
+            "Required": true
+          }
+        ],
+        "LambdaConfig": {
+          "PreSignUp": { "Fn::GetAtt": ["CognitoPreSignUpFunction", "Arn"] },
+          "DefineAuthChallenge": { "Fn::GetAtt": ["CognitoDefineAuthChallengeFunction", "Arn"] },
+          "CreateAuthChallenge": { "Fn::GetAtt": ["CognitoCreateAuthChallengeFunction", "Arn"] },
+          "VerifyAuthChallengeResponse": { "Fn::GetAtt": ["CognitoVerifyAuthChallengeFunction", "Arn"] }
+        }
+      }
+    },
+    "DoctorAppointmentUserPoolClient": {
+      "Type": "AWS::Cognito::UserPoolClient",
+      "Properties": {
+        "ClientName": { "Fn::Sub": "DoctorAppointmentClient-${StageName}" },
+        "UserPoolId": { "Ref": "DoctorAppointmentUserPool" },
+        "GenerateSecret": false,
+        "ExplicitAuthFlows": [
+          "ALLOW_CUSTOM_AUTH",
+          "ALLOW_REFRESH_TOKEN_AUTH"
+        ],
+        "AccessTokenValidity": 1,
+        "IdTokenValidity": 1,
+        "RefreshTokenValidity": 30,
+        "TokenValidityUnits": {
+          "AccessToken": "hours",
+          "IdToken": "hours",
+          "RefreshToken": "days"
+        },
+        "PreventUserExistenceErrors": "ENABLED"
+      }
+    },
+    "PatientCognitoGroup": {
+      "Type": "AWS::Cognito::UserPoolGroup",
+      "Properties": {
+        "GroupName": "PATIENT",
+        "UserPoolId": { "Ref": "DoctorAppointmentUserPool" },
+        "Description": "Default end-user patient role"
+      }
+    },
+    "DoctorCognitoGroup": {
+      "Type": "AWS::Cognito::UserPoolGroup",
+      "Properties": {
+        "GroupName": "DOCTOR",
+        "UserPoolId": { "Ref": "DoctorAppointmentUserPool" },
+        "Description": "Admin-approved doctor role"
+      }
+    },
+    "AdminCognitoGroup": {
+      "Type": "AWS::Cognito::UserPoolGroup",
+      "Properties": {
+        "GroupName": "ADMIN",
+        "UserPoolId": { "Ref": "DoctorAppointmentUserPool" },
+        "Description": "System administrator role"
+      }
+    },
+    "DoctorAppointmentRestApi": {
+      "Type": "AWS::Serverless::Api",
+      "Properties": {
+        "StageName": { "Ref": "StageName" },
+        "Cors": {
+          "AllowMethods": "'GET,POST,PATCH,DELETE,OPTIONS'",
+          "AllowHeaders": "'Content-Type,Authorization,Idempotency-Key'",
+          "AllowOrigin": { "Fn::Sub": "'${AllowedCorsOrigin}'" }
+        },
+        "MethodSettings": [
+          {
+            "ResourcePath": "/*",
+            "HttpMethod": "*",
+            "ThrottlingBurstLimit": 50,
+            "ThrottlingRateLimit": 25
+          }
+        ]
+      }
+    },
+    "DoctorAppointmentWebSocketApi": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": { "Fn::Sub": "DoctorAppointmentWebSocket-${StageName}" },
+        "ProtocolType": "WEBSOCKET",
+        "RouteSelectionExpression": "$request.body.action"
+      }
+    },
+    "WebSocketStage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "StageName": { "Ref": "StageName" },
+        "AutoDeploy": true
+      }
+    },
+    "CognitoPreSignUpFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/cognito/preSignUp.handler"
+      }
+    },
+    "CognitoDefineAuthChallengeFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/cognito/defineAuthChallenge.handler"
+      }
+    },
+    "CognitoCreateAuthChallengeFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/cognito/createAuthChallenge.handler",
+        "Environment": {
+          "Variables": {
+            "OTP_HMAC_SECRET": { "Ref": "OtpHmacSecretParam" }
+          }
+        },
+        "Policies": [
+          {
+            "SESCrudPolicy": {
+              "IdentityName": { "Ref": "SesFromEmail" }
+            }
+          }
+        ]
+      }
+    },
+    "CognitoVerifyAuthChallengeFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/cognito/verifyAuthChallenge.handler",
+        "Environment": {
+          "Variables": {
+            "OTP_HMAC_SECRET": { "Ref": "OtpHmacSecretParam" }
+          }
+        }
+      }
+    },
+    "RestApiRouterFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/restRouter.handler",
+        "Environment": {
+          "Variables": {
+            "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" },
+            "RAZORPAY_KEY_SECRET": { "Ref": "RazorpayKeySecretParam" },
+            "WEBSOCKET_ENDPOINT": {
+              "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+            }
+          }
+        },
+        "Policies": [
+          {
+            "DynamoDBCrudPolicy": {
+              "TableName": { "Ref": "DoctorAppointmentTable" }
+            }
+          },
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["s3:PutObject", "s3:GetObject", "s3:HeadObject"],
+                "Resource": { "Fn::Sub": "${MedicalReportsBucket.Arn}/*" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["ses:SendEmail", "ses:SendRawEmail"],
+                "Resource": "*"
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["execute-api:ManageConnections"],
+                "Resource": {
+                  "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
+                }
+              },
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "cognito-idp:AdminCreateUser",
+                  "cognito-idp:AdminAddUserToGroup",
+                  "cognito-idp:AdminGetUser"
+                ],
+                "Resource": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }
+              }
+            ]
+          }
+        ],
+        "Events": {
+          "ApiProxy": {
+            "Type": "Api",
+            "Properties": {
+              "RestApiId": { "Ref": "DoctorAppointmentRestApi" },
+              "Path": "/{proxy+}",
+              "Method": "ANY"
+            }
+          }
+        }
+      }
+    },
+    "WebSocketHandlerFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/websocket.handler",
+        "Policies": [
+          {
+            "DynamoDBCrudPolicy": {
+              "TableName": { "Ref": "DoctorAppointmentTable" }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "RestApiUrl": {
+      "Description": "API Gateway REST URL",
+      "Value": {
+        "Fn::Sub": "https://${DoctorAppointmentRestApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+      }
+    },
+    "WebSocketUrl": {
+      "Description": "API Gateway WebSocket URL",
+      "Value": {
+        "Fn::Sub": "wss://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+      }
+    },
+    "UserPoolId": {
+      "Value": { "Ref": "DoctorAppointmentUserPool" }
+    },
+    "UserPoolClientId": {
+      "Value": { "Ref": "DoctorAppointmentUserPoolClient" }
+    },
+    "DynamoTableName": {
+      "Value": { "Ref": "DoctorAppointmentTable" }
+    },
+    "MedicalReportsBucketName": {
+      "Value": { "Ref": "MedicalReportsBucket" }
+    }
+  }
+}
