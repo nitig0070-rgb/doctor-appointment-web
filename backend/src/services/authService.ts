@@ -1,0 +1,524 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { RateLimiter } from "../middleware/rateLimit.js";
+import type { CognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
+import type { AuditRepository } from "../repositories/auditRepository.js";
+import type { UserProfileRecord, UserRepository } from "../repositories/userRepository.js";
+import {
+  OTP_COOLDOWN_SECONDS,
+  OTP_MAX_ATTEMPTS,
+  OTP_TTL_SECONDS,
+  assertStrongSecret,
+  decryptSessionToken,
+  encryptSessionToken,
+  generateInternalCognitoPassword,
+  hashEmailIdentifier,
+  maskEmail,
+} from "../security/otpCrypto.js";
+import { safeTextSchema } from "../security/sanitize.js";
+import { AppError, type AuthenticatedUser } from "../types/common.js";
+
+const emailInputSchema = z
+  .string()
+  .trim()
+  .email("Valid email address is required")
+  .max(254)
+  .transform((v) => v.toLowerCase());
+
+export const registerSchema = z
+  .object({
+    name: safeTextSchema({ field: "name", min: 2, max: 80 }),
+    email: emailInputSchema,
+  })
+  .strict();
+
+export const confirmRegistrationSchema = z
+  .object({
+    email: emailInputSchema,
+    code: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, "Verification code must be 6 digits"),
+  })
+  .strict();
+
+export const emailOnlySchema = z
+  .object({
+    email: emailInputSchema,
+  })
+  .strict();
+
+export const verifyLoginOtpSchema = z
+  .object({
+    challengeId: z.string().uuid("Invalid challengeId"),
+    email: emailInputSchema,
+    otp: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, "OTP must be 6 digits"),
+  })
+  .strict();
+
+export const refreshSessionSchema = z
+  .object({
+    refreshToken: z.string().trim().min(10).max(4096),
+  })
+  .strict();
+
+export class AuthService {
+  private readonly sessionEncryptionKey: string;
+  private readonly minAuthResponseMs: number;
+
+  constructor(
+    private readonly deps: {
+      users: UserRepository;
+      cognito: CognitoAuthProvider;
+      audit: AuditRepository;
+      rateLimiter: RateLimiter;
+      sessionEncryptionKey: string;
+      nowSeconds?: () => number;
+      minAuthResponseMs?: number;
+    }
+  ) {
+    this.sessionEncryptionKey = assertStrongSecret(
+      deps.sessionEncryptionKey,
+      "SESSION_ENCRYPTION_KEY"
+    );
+    this.minAuthResponseMs = deps.minAuthResponseMs ?? 0;
+  }
+
+  private nowEpoch(): number {
+    return this.deps.nowSeconds ? this.deps.nowSeconds() : Math.floor(Date.now() / 1000);
+  }
+
+  private async equalizeResponseTiming(startMs: number): Promise<void> {
+    if (this.minAuthResponseMs <= 0) return;
+    const elapsed = Date.now() - startMs;
+    const remaining = this.minAuthResponseMs - elapsed;
+    if (remaining > 0) {
+      await new Promise((resolve) => setTimeout(resolve, remaining));
+    }
+  }
+
+  private async enforceEmailCooldown(emailHash: string, nowEpoch: number): Promise<void> {
+    const existing = await this.deps.users.getOtpCooldown(emailHash);
+    if (existing && nowEpoch - existing.lastSentAt < OTP_COOLDOWN_SECONDS) {
+      const retryAfterSeconds = Math.max(
+        OTP_COOLDOWN_SECONDS - (nowEpoch - existing.lastSentAt),
+        1
+      );
+      throw new AppError(
+        429,
+        "TOO_MANY_REQUESTS",
+        "Please wait before requesting another verification code.",
+        { retryAfterSeconds }
+      );
+    }
+    await this.deps.users.setOtpCooldown(emailHash, nowEpoch, OTP_COOLDOWN_SECONDS);
+  }
+
+  async register(
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<{
+    status: "CONFIRMATION_REQUIRED";
+    email: string;
+    message: string;
+  }> {
+    const input = registerSchema.parse(rawBody);
+    const nowEpoch = this.nowEpoch();
+    const emailHash = hashEmailIdentifier(input.email);
+
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-register-ip", maxRequests: 10, windowSeconds: 900 },
+      identifier: meta.ipAddress,
+      nowSeconds: nowEpoch,
+    });
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-register-email", maxRequests: 5, windowSeconds: 900 },
+      identifier: emailHash,
+      nowSeconds: nowEpoch,
+    });
+
+    const existing = await this.deps.users.getByEmail(input.email);
+    if (!existing) {
+      const { userSub } = await this.deps.cognito.signUp({
+        email: input.email,
+        name: input.name,
+        password: generateInternalCognitoPassword(),
+      });
+
+      await this.deps.users.createUserProfile({
+        userId: userSub,
+        name: input.name,
+        email: input.email,
+        role: "PATIENT",
+        status: "UNCONFIRMED",
+        emailVerified: false,
+        approvalStatus: "ACTIVE",
+        now: new Date(nowEpoch * 1000),
+      });
+
+      await this.deps.audit.record({
+        actorId: userSub,
+        actorRole: "PATIENT",
+        action: "USER_REGISTERED",
+        entityType: "USER",
+        entityId: userSub,
+        after: { role: "PATIENT", status: "UNCONFIRMED", emailVerified: false },
+        ipAddress: meta.ipAddress,
+        requestId: meta.requestId,
+        now: new Date(nowEpoch * 1000),
+      });
+    }
+
+    // Uniform response avoids account enumeration during registration
+    return {
+      status: "CONFIRMATION_REQUIRED",
+      email: maskEmail(input.email),
+      message: "If eligible, a verification code has been sent to your email.",
+    };
+  }
+
+  async confirmRegistration(
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<{
+    confirmed: true;
+    role: "PATIENT";
+    nextStep: "LOGIN_WITH_OTP";
+  }> {
+    const input = confirmRegistrationSchema.parse(rawBody);
+    const nowEpoch = this.nowEpoch();
+    const emailHash = hashEmailIdentifier(input.email);
+
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-confirm", maxRequests: 8, windowSeconds: 900 },
+      identifier: `${meta.ipAddress}:${emailHash}`,
+      nowSeconds: nowEpoch,
+    });
+
+    try {
+      await this.deps.cognito.confirmSignUp({
+        email: input.email,
+        code: input.code,
+      });
+    } catch {
+      throw new AppError(401, "UNAUTHORIZED", "Invalid or expired verification code");
+    }
+
+    // Always assign PATIENT group server-side for self-registration
+    await this.deps.cognito.addUserToGroup({
+      username: input.email,
+      group: "PATIENT",
+    });
+
+    const user = await this.deps.users.getByEmail(input.email);
+    if (user) {
+      await this.deps.users.markEmailConfirmed(user.userId, new Date(nowEpoch * 1000));
+      await this.deps.audit.record({
+        actorId: user.userId,
+        actorRole: "PATIENT",
+        action: "USER_EMAIL_CONFIRMED",
+        entityType: "USER",
+        entityId: user.userId,
+        before: { status: user.status, emailVerified: user.emailVerified },
+        after: { status: "CONFIRMED", emailVerified: true, role: "PATIENT" },
+        ipAddress: meta.ipAddress,
+        requestId: meta.requestId,
+        now: new Date(nowEpoch * 1000),
+      });
+    }
+
+    return {
+      confirmed: true,
+      role: "PATIENT",
+      nextStep: "LOGIN_WITH_OTP",
+    };
+  }
+
+  async resendRegistrationCode(
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<{ cooldownSeconds: number; message: string }> {
+    const input = emailOnlySchema.parse(rawBody);
+    const nowEpoch = this.nowEpoch();
+    const emailHash = hashEmailIdentifier(input.email);
+
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-resend-ip", maxRequests: 10, windowSeconds: 900 },
+      identifier: meta.ipAddress,
+      nowSeconds: nowEpoch,
+    });
+    await this.enforceEmailCooldown(emailHash, nowEpoch);
+
+    const existing = await this.deps.users.getByEmail(input.email);
+    if (existing && existing.status === "UNCONFIRMED") {
+      await this.deps.cognito.resendConfirmationCode({ email: input.email });
+    }
+
+    return {
+      cooldownSeconds: OTP_COOLDOWN_SECONDS,
+      message: "If your registration is awaiting verification, a new code has been sent.",
+    };
+  }
+
+  async requestLoginOtp(
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<{
+    challengeId: string;
+    expiresInSeconds: number;
+    cooldownSeconds: number;
+    message: string;
+  }> {
+    const startMs = Date.now();
+    const input = emailOnlySchema.parse(rawBody);
+    const nowEpoch = this.nowEpoch();
+    const emailHash = hashEmailIdentifier(input.email);
+
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-otp-ip", maxRequests: 15, windowSeconds: 900 },
+      identifier: meta.ipAddress,
+      nowSeconds: nowEpoch,
+    });
+    await this.enforceEmailCooldown(emailHash, nowEpoch);
+
+    const challengeId = randomUUID();
+    try {
+      const profile = await this.deps.users.getByEmail(input.email);
+
+      // Never initiate CUSTOM_AUTH for nonexistent, unconfirmed, or unapproved accounts
+      const eligible =
+        profile !== null &&
+        profile.status === "CONFIRMED" &&
+        profile.emailVerified &&
+        (profile.role !== "DOCTOR" || profile.approvalStatus === "APPROVED") &&
+        profile.approvalStatus !== "SUSPENDED";
+
+      if (eligible) {
+        const { session } = await this.deps.cognito.initiateCustomAuth({
+          email: input.email,
+        });
+        const encryptedSession = encryptSessionToken(session, this.sessionEncryptionKey);
+        const expiresAt = nowEpoch + OTP_TTL_SECONDS;
+
+        await this.deps.users.createOtpSession({
+          challengeId,
+          emailHash,
+          encryptedSession,
+          expiresAt,
+          maxAttempts: OTP_MAX_ATTEMPTS,
+          nowEpoch,
+        });
+
+        await this.deps.audit.record({
+          actorId: profile.userId,
+          actorRole: profile.role,
+          action: "LOGIN_OTP_REQUESTED",
+          entityType: "USER",
+          entityId: profile.userId,
+          after: { challengeId },
+          ipAddress: meta.ipAddress,
+          requestId: meta.requestId,
+          now: new Date(nowEpoch * 1000),
+        });
+      } else {
+        // Constant-cost cryptographic work on ineligible path to reduce timing side-channel
+        encryptSessionToken(`decoy:${challengeId}`, this.sessionEncryptionKey);
+      }
+
+      // Uniform response protects against email/account enumeration
+      return {
+        challengeId,
+        expiresInSeconds: OTP_TTL_SECONDS,
+        cooldownSeconds: OTP_COOLDOWN_SECONDS,
+        message: "If a confirmed account exists for this email, a login OTP has been sent.",
+      };
+    } finally {
+      await this.equalizeResponseTiming(startMs);
+    }
+  }
+
+  async verifyLoginOtp(
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<{
+    accessToken: string;
+    idToken: string;
+    refreshToken: string;
+    expiresIn: number;
+    user: {
+      userId: string;
+      email: string;
+      name: string;
+      role: UserProfileRecord["role"];
+      doctorId?: string;
+    };
+  }> {
+    const input = verifyLoginOtpSchema.parse(rawBody);
+    const nowEpoch = this.nowEpoch();
+    const emailHash = hashEmailIdentifier(input.email);
+
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-otp-verify", maxRequests: 15, windowSeconds: 900 },
+      identifier: meta.ipAddress,
+      nowSeconds: nowEpoch,
+    });
+
+    const existing = await this.deps.users.getOtpSession(input.challengeId);
+    if (!existing || existing.emailHash !== emailHash) {
+      throw new AppError(401, "UNAUTHORIZED", "Invalid or expired OTP");
+    }
+    if (existing.state === "CONSUMED" || existing.state === "LOCKED") {
+      throw new AppError(401, "UNAUTHORIZED", "OTP challenge is no longer active");
+    }
+    if (existing.state === "VERIFYING") {
+      throw new AppError(409, "CONFLICT", "OTP verification already in progress");
+    }
+    if (nowEpoch > existing.expiresAt || existing.attempts >= existing.maxAttempts) {
+      throw new AppError(401, "UNAUTHORIZED", "Invalid or expired OTP");
+    }
+
+    let lockedSession;
+    try {
+      lockedSession = await this.deps.users.lockOtpSessionForVerification({
+        challengeId: input.challengeId,
+        emailHash,
+        maxAttempts: OTP_MAX_ATTEMPTS,
+        nowEpoch,
+      });
+    } catch {
+      throw new AppError(409, "CONFLICT", "OTP verification conflict or expired session");
+    }
+
+    const rawSession = decryptSessionToken(
+      existing.encryptedSession,
+      this.sessionEncryptionKey
+    );
+
+    let challengeResult;
+    try {
+      challengeResult = await this.deps.cognito.respondToCustomAuthChallenge({
+        email: input.email,
+        otp: input.otp,
+        session: rawSession,
+      });
+    } catch {
+      const nextAttempts = (lockedSession?.attempts ?? existing.attempts) + 1;
+      await this.deps.users.releaseOtpSessionOnFailure({
+        challengeId: input.challengeId,
+        nextAttempts,
+        maxAttempts: OTP_MAX_ATTEMPTS,
+      });
+      throw new AppError(401, "UNAUTHORIZED", "Invalid or expired OTP");
+    }
+
+    if (!challengeResult.authenticated) {
+      const nextAttempts = (lockedSession?.attempts ?? existing.attempts) + 1;
+      const nextEncryptedSession = challengeResult.nextSession
+        ? encryptSessionToken(challengeResult.nextSession, this.sessionEncryptionKey)
+        : undefined;
+      await this.deps.users.releaseOtpSessionOnFailure({
+        challengeId: input.challengeId,
+        nextAttempts,
+        maxAttempts: OTP_MAX_ATTEMPTS,
+        nextEncryptedSession,
+      });
+      throw new AppError(401, "UNAUTHORIZED", "Invalid or expired OTP");
+    }
+
+    await this.deps.users.markOtpSessionConsumed(input.challengeId);
+
+    const profile = await this.deps.users.getByEmail(input.email);
+    if (!profile || profile.status !== "CONFIRMED") {
+      throw new AppError(403, "FORBIDDEN", "Account is not confirmed");
+    }
+    if (profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
+      throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval");
+    }
+    if (profile.approvalStatus === "SUSPENDED") {
+      throw new AppError(403, "FORBIDDEN", "Account is suspended");
+    }
+
+    await this.deps.audit.record({
+      actorId: profile.userId,
+      actorRole: profile.role,
+      action: "LOGIN_OTP_SUCCEEDED",
+      entityType: "USER",
+      entityId: profile.userId,
+      after: { challengeId: input.challengeId, role: profile.role },
+      ipAddress: meta.ipAddress,
+      requestId: meta.requestId,
+      now: new Date(nowEpoch * 1000),
+    });
+
+    return {
+      ...challengeResult.tokens,
+      user: {
+        userId: profile.userId,
+        email: profile.email,
+        name: profile.name,
+        role: profile.role,
+        ...(profile.doctorId ? { doctorId: profile.doctorId } : {}),
+      },
+    };
+  }
+
+  async refreshSession(
+    rawBody: unknown,
+    meta: { ipAddress: string }
+  ): Promise<{ accessToken: string; idToken: string; expiresIn: number }> {
+    const input = refreshSessionSchema.parse(rawBody);
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-refresh", maxRequests: 30, windowSeconds: 900 },
+      identifier: meta.ipAddress,
+      nowSeconds: this.nowEpoch(),
+    });
+
+    try {
+      return await this.deps.cognito.refreshTokens({
+        refreshToken: input.refreshToken,
+      });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(401, "UNAUTHORIZED", "Invalid or expired refresh token");
+    }
+  }
+
+  async getMe(user: AuthenticatedUser): Promise<{
+    userId: string;
+    email: string;
+    name: string;
+    role: AuthenticatedUser["role"];
+    emailVerified: boolean;
+    approvalStatus: UserProfileRecord["approvalStatus"];
+    doctorId?: string;
+  }> {
+    const profile = await this.deps.users.getByUserId(user.userId);
+    if (!profile) {
+      throw new AppError(404, "NOT_FOUND", "User profile not found");
+    }
+    if (profile.status !== "CONFIRMED" || !profile.emailVerified) {
+      throw new AppError(403, "FORBIDDEN", "Account email verification required");
+    }
+    if (user.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
+      throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval");
+    }
+    if (profile.approvalStatus === "SUSPENDED") {
+      throw new AppError(403, "FORBIDDEN", "Account is suspended");
+    }
+
+    return {
+      userId: profile.userId,
+      email: profile.email,
+      name: profile.name,
+      role: user.role,
+      emailVerified: profile.emailVerified,
+      approvalStatus: profile.approvalStatus,
+      ...(profile.doctorId ?? user.doctorId
+        ? { doctorId: profile.doctorId ?? user.doctorId }
+        : {}),
+    };
+  }
+}

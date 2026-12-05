@@ -118,7 +118,8 @@ export function decodeCursor(cursor?: string): Record<string, unknown> | undefin
  */
 export function buildSafeUpdateExpression(
   updates: Record<string, unknown>,
-  increments: Record<string, number> = {}
+  increments: Record<string, number> = {},
+  removals: string[] = []
 ): {
   updateExpression: string;
   expressionAttributeNames: Record<string, string>;
@@ -128,6 +129,7 @@ export function buildSafeUpdateExpression(
   const values: Record<string, unknown> = {};
   const setParts: string[] = [];
   const addParts: string[] = [];
+  const removeParts: string[] = [];
   let idx = 0;
 
   for (const [field, value] of Object.entries(updates)) {
@@ -155,9 +157,20 @@ export function buildSafeUpdateExpression(
     idx += 1;
   }
 
+  for (const field of removals) {
+    if (!/^[a-zA-Z0-9_]+$/.test(field)) {
+      throw new AppError(400, "BAD_REQUEST", `Unsupported remove attribute: ${field}`);
+    }
+    const nameKey = `#r${idx}`;
+    names[nameKey] = field;
+    removeParts.push(nameKey);
+    idx += 1;
+  }
+
   const clauses: string[] = [];
   if (setParts.length > 0) clauses.push(`SET ${setParts.join(", ")}`);
   if (addParts.length > 0) clauses.push(`ADD ${addParts.join(", ")}`);
+  if (removeParts.length > 0) clauses.push(`REMOVE ${removeParts.join(", ")}`);
 
   if (clauses.length === 0) {
     throw new AppError(400, "BAD_REQUEST", "No update fields provided");
