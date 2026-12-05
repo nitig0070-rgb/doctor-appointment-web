@@ -1,0 +1,345 @@
+import { AppError } from "../../../backend/src/types/common.js";
+import type {
+  DynamoDbAdapter,
+  DynamoItem,
+  PutOptions,
+  QueryOptions,
+  QueryResult,
+  TransactOperation,
+  UpdateOptions,
+} from "../../../backend/src/repositories/dynamoAdapter.js";
+
+function cloneItem<T>(item: T): T {
+  return structuredClone(item);
+}
+
+function makeKey(pk: string, sk: string): string {
+  return `${pk}\u0000${sk}`;
+}
+
+function resolveName(token: string, names?: Record<string, string>): string {
+  return names?.[token] ?? token;
+}
+
+function checkCondition(
+  existing: DynamoItem | undefined,
+  condition?: string,
+  names?: Record<string, string>,
+  values?: Record<string, unknown>
+): boolean {
+  if (!condition) return true;
+  const clauses = condition.split(/\s+AND\s+/i).map((c) => c.trim());
+
+  for (const clause of clauses) {
+    if (/^attribute_not_exists\(([^)]+)\)$/i.test(clause)) {
+      if (existing) return false;
+      continue;
+    }
+    if (/^attribute_exists\(([^)]+)\)$/i.test(clause)) {
+      if (!existing) return false;
+      continue;
+    }
+    const eqMatch = clause.match(/^([#\w]+)\s*=\s*(:\w+)$/);
+    if (eqMatch) {
+      const attr = resolveName(eqMatch[1]!, names);
+      const expected = values?.[eqMatch[2]!];
+      if (!existing || existing[attr] !== expected) return false;
+      continue;
+    }
+    throw new Error(`Unsupported ConditionExpression clause in test engine: ${clause}`);
+  }
+  return true;
+}
+
+function matchesFilter(
+  item: DynamoItem,
+  filterExpression?: string,
+  names?: Record<string, string>,
+  values?: Record<string, unknown>
+): boolean {
+  if (!filterExpression) return true;
+  const clauses = filterExpression.split(/\s+AND\s+/i).map((c) => c.trim());
+
+  for (const clause of clauses) {
+    const containsMatch = clause.match(/^contains\(\s*([#\w]+)\s*,\s*(:\w+)\s*\)$/i);
+    if (containsMatch) {
+      const attr = resolveName(containsMatch[1]!, names);
+      const needle = String(values?.[containsMatch[2]!] ?? "");
+      const hay = String(item[attr] ?? "");
+      if (!hay.includes(needle)) return false;
+      continue;
+    }
+
+    const eqMatch = clause.match(/^([#\w]+)\s*=\s*(:\w+)$/);
+    if (eqMatch) {
+      const attr = resolveName(eqMatch[1]!, names);
+      const expected = values?.[eqMatch[2]!];
+      if (item[attr] !== expected) return false;
+      continue;
+    }
+
+    throw new Error(`Unsupported FilterExpression clause in test engine: ${clause}`);
+  }
+  return true;
+}
+
+function applyUpdate(
+  current: DynamoItem | undefined,
+  key: { PK: string; SK: string },
+  updateExpression: string,
+  names?: Record<string, string>,
+  values?: Record<string, unknown>
+): DynamoItem {
+  const target: DynamoItem = current
+    ? cloneItem(current)
+    : { PK: key.PK, SK: key.SK };
+
+  const setSection = updateExpression.match(/SET\s+(.+?)(?=\s+ADD\s+|$)/i);
+  if (setSection?.[1]) {
+    for (const part of setSection[1].split(",")) {
+      const m = part.trim().match(/^([#\w]+)\s*=\s*(:\w+)$/);
+      if (!m) throw new Error(`Unsupported SET clause: ${part}`);
+      const attr = resolveName(m[1]!, names);
+      target[attr] = cloneItem(values?.[m[2]!]);
+    }
+  }
+
+  const addSection = updateExpression.match(/ADD\s+(.+?)(?=\s+SET\s+|$)/i);
+  if (addSection?.[1]) {
+    for (const part of addSection[1].split(",")) {
+      const m = part.trim().match(/^([#\w]+)\s+(:\w+)$/);
+      if (!m) throw new Error(`Unsupported ADD clause: ${part}`);
+      const attr = resolveName(m[1]!, names);
+      const delta = Number(values?.[m[2]!] ?? 0);
+      const prev = typeof target[attr] === "number" ? (target[attr] as number) : 0;
+      target[attr] = prev + delta;
+    }
+  }
+
+  return target;
+}
+
+export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
+  private readonly store = new Map<string, DynamoItem>();
+
+  clear(): void {
+    this.store.clear();
+  }
+
+  count(): number {
+    return this.store.size;
+  }
+
+  async get<T extends DynamoItem = DynamoItem>(key: {
+    PK: string;
+    SK: string;
+  }): Promise<T | null> {
+    const found = this.store.get(makeKey(key.PK, key.SK));
+    return found ? (cloneItem(found) as T) : null;
+  }
+
+  async put(options: PutOptions): Promise<void> {
+    const k = makeKey(options.item.PK, options.item.SK);
+    const existing = this.store.get(k);
+    if (
+      !checkCondition(
+        existing,
+        options.conditionExpression,
+        options.expressionAttributeNames,
+        options.expressionAttributeValues
+      )
+    ) {
+      throw new AppError(409, "CONFLICT", "ConditionalCheckFailedException");
+    }
+    this.store.set(k, cloneItem(options.item));
+  }
+
+  async update<T extends DynamoItem = DynamoItem>(
+    options: UpdateOptions
+  ): Promise<T | null> {
+    const k = makeKey(options.key.PK, options.key.SK);
+    const existing = this.store.get(k);
+    if (
+      !checkCondition(
+        existing,
+        options.conditionExpression,
+        options.expressionAttributeNames,
+        options.expressionAttributeValues
+      )
+    ) {
+      throw new AppError(409, "CONFLICT", "ConditionalCheckFailedException");
+    }
+    const updated = applyUpdate(
+      existing,
+      options.key,
+      options.updateExpression,
+      options.expressionAttributeNames,
+      options.expressionAttributeValues
+    );
+    this.store.set(k, updated);
+    return options.returnValues === "NONE" ? null : (cloneItem(updated) as T);
+  }
+
+  async delete(key: { PK: string; SK: string }, conditionExpression?: string): Promise<void> {
+    const k = makeKey(key.PK, key.SK);
+    const existing = this.store.get(k);
+    if (!checkCondition(existing, conditionExpression)) {
+      throw new AppError(409, "CONFLICT", "ConditionalCheckFailedException");
+    }
+    this.store.delete(k);
+  }
+
+  async query<T extends DynamoItem = DynamoItem>(
+    options: QueryOptions
+  ): Promise<QueryResult<T>> {
+    const pkAttr = options.indexName ? `${options.indexName}PK` : "PK";
+    const skAttr = options.indexName ? `${options.indexName}SK` : "SK";
+
+    const parts = options.keyConditionExpression
+      .split(/\s+AND\s+/i)
+      .map((p) => p.trim());
+
+    const pkClause = parts[0]?.match(/^([#\w]+)\s*=\s*(:\w+)$/);
+    if (!pkClause) {
+      throw new Error(`Unsupported KeyConditionExpression: ${options.keyConditionExpression}`);
+    }
+    const pkVal = options.expressionAttributeValues[pkClause[2]!];
+
+    let skPredicate: (sk: string) => boolean = () => true;
+    if (parts[1]) {
+      const skClause = parts[1];
+      const eqMatch = skClause.match(/^([#\w]+)\s*=\s*(:\w+)$/);
+      const beginsMatch = skClause.match(/^begins_with\(\s*([#\w]+)\s*,\s*(:\w+)\s*\)$/i);
+      const betweenMatch = skClause.match(
+        /^([#\w]+)\s+BETWEEN\s+(:\w+)\s+AND\s+(:\w+)$/i
+      );
+
+      if (eqMatch) {
+        const expected = String(options.expressionAttributeValues[eqMatch[2]!] ?? "");
+        skPredicate = (sk) => sk === expected;
+      } else if (beginsMatch) {
+        const prefix = String(options.expressionAttributeValues[beginsMatch[2]!] ?? "");
+        skPredicate = (sk) => sk.startsWith(prefix);
+      } else if (betweenMatch) {
+        const low = String(options.expressionAttributeValues[betweenMatch[2]!] ?? "");
+        const high = String(options.expressionAttributeValues[betweenMatch[3]!] ?? "");
+        skPredicate = (sk) => sk >= low && sk <= high;
+      } else {
+        throw new Error(`Unsupported SK key condition: ${skClause}`);
+      }
+    }
+
+    const candidates = Array.from(this.store.values()).filter((item) => {
+      if (item[pkAttr] !== pkVal) return false;
+      const sk = item[skAttr];
+      if (typeof sk !== "string") return false;
+      return skPredicate(sk);
+    });
+
+    const asc = options.scanIndexForward ?? true;
+    candidates.sort((a, b) => {
+      const sa = String(a[skAttr] ?? "");
+      const sb = String(b[skAttr] ?? "");
+      return asc ? sa.localeCompare(sb) : sb.localeCompare(sa);
+    });
+
+    let startIdx = 0;
+    if (options.exclusiveStartKey) {
+      const cursorPk = options.exclusiveStartKey.PK;
+      const cursorSk = options.exclusiveStartKey.SK;
+      const foundIdx = candidates.findIndex(
+        (item) => item.PK === cursorPk && item.SK === cursorSk
+      );
+      if (foundIdx >= 0) {
+        startIdx = foundIdx + 1;
+      }
+    }
+
+    const filtered: T[] = [];
+    let lastEvaluatedItem: DynamoItem | undefined;
+    const limit = options.limit ?? candidates.length;
+
+    for (let i = startIdx; i < candidates.length; i += 1) {
+      const item = candidates[i]!;
+      if (
+        matchesFilter(
+          item,
+          options.filterExpression,
+          options.expressionAttributeNames,
+          options.expressionAttributeValues
+        )
+      ) {
+        filtered.push(cloneItem(item) as T);
+      }
+      if (filtered.length >= limit && i < candidates.length - 1) {
+        lastEvaluatedItem = item;
+        break;
+      }
+    }
+
+    const lastEvaluatedKey = lastEvaluatedItem
+      ? {
+          PK: lastEvaluatedItem.PK,
+          SK: lastEvaluatedItem.SK,
+          ...(options.indexName
+            ? {
+                [`${options.indexName}PK`]: lastEvaluatedItem[pkAttr],
+                [`${options.indexName}SK`]: lastEvaluatedItem[skAttr],
+              }
+            : {}),
+        }
+      : undefined;
+
+    return { items: filtered, lastEvaluatedKey };
+  }
+
+  async transactWrite(operations: TransactOperation[]): Promise<void> {
+    // Validate all operations before mutating state
+    const staged = new Map(this.store);
+    for (const op of operations) {
+      if ("put" in op) {
+        const k = makeKey(op.put.item.PK, op.put.item.SK);
+        const existing = staged.get(k);
+        if (
+          !checkCondition(
+            existing,
+            op.put.conditionExpression,
+            op.put.expressionAttributeNames,
+            op.put.expressionAttributeValues
+          )
+        ) {
+          throw new AppError(409, "CONFLICT", "TransactionCanceledException");
+        }
+        staged.set(k, cloneItem(op.put.item));
+      } else {
+        const k = makeKey(op.update.key.PK, op.update.key.SK);
+        const existing = staged.get(k);
+        if (
+          !checkCondition(
+            existing,
+            op.update.conditionExpression,
+            op.update.expressionAttributeNames,
+            op.update.expressionAttributeValues
+          )
+        ) {
+          throw new AppError(409, "CONFLICT", "TransactionCanceledException");
+        }
+        staged.set(
+          k,
+          applyUpdate(
+            existing,
+            op.update.key,
+            op.update.updateExpression,
+            op.update.expressionAttributeNames,
+            op.update.expressionAttributeValues
+          )
+        );
+      }
+    }
+
+    this.store.clear();
+    for (const [k, v] of staged.entries()) {
+      this.store.set(k, v);
+    }
+  }
+}
