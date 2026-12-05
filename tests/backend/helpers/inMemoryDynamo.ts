@@ -39,11 +39,22 @@ function checkCondition(
       if (!existing) return false;
       continue;
     }
-    const eqMatch = clause.match(/^([#\w]+)\s*=\s*(:\w+)$/);
-    if (eqMatch) {
-      const attr = resolveName(eqMatch[1]!, names);
-      const expected = values?.[eqMatch[2]!];
-      if (!existing || existing[attr] !== expected) return false;
+    const cmpMatch = clause.match(/^([#\w]+)\s*(=|<|>|<=|>=)\s*(:\w+)$/);
+    if (cmpMatch) {
+      const attr = resolveName(cmpMatch[1]!, names);
+      const op = cmpMatch[2]!;
+      const expected = values?.[cmpMatch[3]!];
+      if (!existing) return false;
+      const actual = existing[attr];
+      if (op === "=") {
+        if (actual !== expected) return false;
+        continue;
+      }
+      if (typeof actual !== "number" || typeof expected !== "number") return false;
+      if (op === "<" && !(actual < expected)) return false;
+      if (op === ">" && !(actual > expected)) return false;
+      if (op === "<=" && !(actual <= expected)) return false;
+      if (op === ">=" && !(actual >= expected)) return false;
       continue;
     }
     throw new Error(`Unsupported ConditionExpression clause in test engine: ${clause}`);
@@ -94,7 +105,7 @@ function applyUpdate(
     ? cloneItem(current)
     : { PK: key.PK, SK: key.SK };
 
-  const setSection = updateExpression.match(/SET\s+(.+?)(?=\s+ADD\s+|$)/i);
+  const setSection = updateExpression.match(/SET\s+(.+?)(?=\s+(?:ADD|REMOVE)\s+|$)/i);
   if (setSection?.[1]) {
     for (const part of setSection[1].split(",")) {
       const m = part.trim().match(/^([#\w]+)\s*=\s*(:\w+)$/);
@@ -104,7 +115,7 @@ function applyUpdate(
     }
   }
 
-  const addSection = updateExpression.match(/ADD\s+(.+?)(?=\s+SET\s+|$)/i);
+  const addSection = updateExpression.match(/ADD\s+(.+?)(?=\s+(?:SET|REMOVE)\s+|$)/i);
   if (addSection?.[1]) {
     for (const part of addSection[1].split(",")) {
       const m = part.trim().match(/^([#\w]+)\s+(:\w+)$/);
@@ -113,6 +124,16 @@ function applyUpdate(
       const delta = Number(values?.[m[2]!] ?? 0);
       const prev = typeof target[attr] === "number" ? (target[attr] as number) : 0;
       target[attr] = prev + delta;
+    }
+  }
+
+  const removeSection = updateExpression.match(/REMOVE\s+(.+?)(?=\s+(?:SET|ADD)\s+|$)/i);
+  if (removeSection?.[1]) {
+    for (const part of removeSection[1].split(",")) {
+      const token = part.trim();
+      if (!/^[#\w]+$/.test(token)) throw new Error(`Unsupported REMOVE clause: ${part}`);
+      const attr = resolveName(token, names);
+      delete target[attr];
     }
   }
 

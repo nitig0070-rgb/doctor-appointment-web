@@ -1,0 +1,364 @@
+import type { APIGatewayProxyEvent } from "aws-lambda";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createAuthRoutes } from "../../../backend/src/handlers/authRoutes.js";
+import { createApiRouter } from "../../../backend/src/middleware/http.js";
+import { RateLimiter } from "../../../backend/src/middleware/rateLimit.js";
+import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
+import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
+import { AuthService } from "../../../backend/src/services/authService.js";
+import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
+import { LocalCognitoTestHarness } from "../helpers/mockCognitoAndEmail.js";
+
+const TEST_HMAC_SECRET = "local-test-only-hmac-secret-at-least-32-bytes";
+const TEST_SESSION_KEY = "local-test-only-session-key-at-least-32-bytes";
+
+function apiEvent(
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {}
+): APIGatewayProxyEvent {
+  return {
+    body: body === undefined ? null : JSON.stringify(body),
+    headers,
+    multiValueHeaders: {},
+    httpMethod: method,
+    isBase64Encoded: false,
+    path,
+    pathParameters: null,
+    queryStringParameters: null,
+    multiValueQueryStringParameters: null,
+    stageVariables: null,
+    resource: path,
+    requestContext: {
+      accountId: "123",
+      apiId: "api",
+      authorizer: null,
+      httpMethod: method,
+      identity: { sourceIp: "203.0.113.55" } as APIGatewayProxyEvent["requestContext"]["identity"],
+      path,
+      protocol: "HTTP/1.1",
+      requestId: `req-${Math.random().toString(36).slice(2)}`,
+      requestTimeEpoch: 0,
+      resourceId: "res",
+      resourcePath: path,
+      stage: "test",
+    },
+  };
+}
+
+describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () => {
+  let db: InMemoryDynamoDbAdapter;
+  let cognito: LocalCognitoTestHarness;
+  let users: UserRepository;
+  let router: ReturnType<typeof createApiRouter>;
+
+  beforeEach(() => {
+    db = new InMemoryDynamoDbAdapter();
+    cognito = new LocalCognitoTestHarness(TEST_HMAC_SECRET);
+    users = new UserRepository(db);
+    const audit = new AuditRepository(db);
+    const rateLimiter = new RateLimiter(db);
+    const authService = new AuthService({
+      users,
+      cognito,
+      audit,
+      rateLimiter,
+      sessionEncryptionKey: TEST_SESSION_KEY,
+      nowSeconds: () => cognito.currentTimeEpoch,
+    });
+    router = createApiRouter({
+      routes: createAuthRoutes(authService),
+      jwtVerifier: cognito,
+      corsOrigin: "http://localhost:3000",
+    });
+  });
+
+  it("completes registration, email confirmation, CUSTOM_AUTH OTP login, refresh, and /me", async () => {
+    // 1. Register (PATIENT only; role escalation blocked)
+    const escalated = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Mallory",
+        email: "mallory@example.com",
+        role: "ADMIN",
+      })
+    );
+    expect(escalated.statusCode).toBe(400);
+
+    const regRes = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Asha Patient",
+        email: "asha@example.com",
+      })
+    );
+    expect(regRes.statusCode).toBe(201);
+    const createdProfile = await users.getByEmail("asha@example.com");
+    expect(createdProfile?.status).toBe("UNCONFIRMED");
+    expect(createdProfile?.emailVerified).toBe(false);
+    expect(createdProfile?.role).toBe("PATIENT");
+
+    // Unconfirmed user must NOT trigger CUSTOM_AUTH login OTP, while returning uniform 200
+    const unconfirmedOtpReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "asha@example.com" })
+    );
+    expect(unconfirmedOtpReq.statusCode).toBe(200);
+    const unconfirmedBody = JSON.parse(unconfirmedOtpReq.body);
+    expect(await users.getOtpSession(unconfirmedBody.challengeId)).toBeNull();
+
+    // Advance past 60s cooldown & confirm registration email
+    cognito.currentTimeEpoch += 65;
+    const regCode = cognito.emailProvider.extractLatestOtp("asha@example.com")!;
+    const confirmRes = await router(
+      apiEvent("POST", "/auth/register/confirm", {
+        email: "asha@example.com",
+        code: regCode,
+      })
+    );
+    expect(confirmRes.statusCode).toBe(200);
+    expect(JSON.parse(confirmRes.body)).toEqual({
+      confirmed: true,
+      role: "PATIENT",
+      nextStep: "LOGIN_WITH_OTP",
+    });
+
+    // 2. Request Login OTP
+    const otpReqRes = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "asha@example.com" })
+    );
+    expect(otpReqRes.statusCode).toBe(200);
+    const { challengeId } = JSON.parse(otpReqRes.body);
+    expect(otpReqRes.body).not.toContain("cognito-sess-");
+
+    // Verify stored DynamoDB OTP_SESSION encrypts Cognito session (never plaintext)
+    const storedOtpSession = await users.getOtpSession(challengeId);
+    expect(storedOtpSession?.encryptedSession).toBeTruthy();
+    expect(storedOtpSession?.encryptedSession).not.toContain("cognito-sess-");
+
+    // 3. Verify OTP
+    const loginOtp = cognito.emailProvider.extractLatestOtp("asha@example.com")!;
+    const verifyRes = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "asha@example.com",
+        otp: loginOtp,
+      })
+    );
+    expect(verifyRes.statusCode).toBe(200);
+    const tokens = JSON.parse(verifyRes.body);
+    expect(tokens.accessToken).toBeTruthy();
+    expect(tokens.refreshToken).toBeTruthy();
+    expect(tokens.user.role).toBe("PATIENT");
+
+    // Consumed OTP session removes encryptedSession attribute and blocks replay
+    const consumedSession = await users.getOtpSession(challengeId);
+    expect(consumedSession?.state).toBe("CONSUMED");
+    expect(consumedSession?.encryptedSession).toBeUndefined();
+
+    const replayRes = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "asha@example.com",
+        otp: loginOtp,
+      })
+    );
+    expect(replayRes.statusCode).toBe(401);
+
+    // 4. Refresh tokens + failure on bad refresh token
+    const refreshOk = await router(
+      apiEvent("POST", "/auth/refresh", { refreshToken: tokens.refreshToken })
+    );
+    expect(refreshOk.statusCode).toBe(200);
+    const refreshed = JSON.parse(refreshOk.body);
+
+    const refreshBad = await router(
+      apiEvent("POST", "/auth/refresh", { refreshToken: "invalid-refresh-token-value" })
+    );
+    expect(refreshBad.statusCode).toBe(401);
+
+    // 5. /me with verified token
+    const meRes = await router(
+      apiEvent("GET", "/me", undefined, {
+        Authorization: `Bearer ${refreshed.accessToken}`,
+      })
+    );
+    expect(meRes.statusCode).toBe(200);
+    expect(JSON.parse(meRes.body).role).toBe("PATIENT");
+
+    // Verify audit logs contain zero OTPs, tokens, or raw Cognito session strings
+    const auditDump = JSON.stringify(
+      await db.query({
+        keyConditionExpression: "PK = :pk",
+        expressionAttributeValues: {
+          ":pk": `AUDIT#${new Date(cognito.currentTimeEpoch * 1000).toISOString().slice(0, 10)}`,
+        },
+      })
+    );
+    expect(auditDump).not.toContain(loginOtp);
+    expect(auditDump).not.toContain(tokens.accessToken);
+    expect(auditDump).not.toContain("cognito-sess-");
+  });
+
+  it("enforces 60s resend cooldown, 5-min expiry, 3-attempt lockout, and uniform enumeration protection", async () => {
+    await users.createUserProfile({
+      userId: "sub-p1",
+      name: "Ravi",
+      email: "ravi@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "sub-p1",
+      email: "ravi@example.com",
+      name: "Ravi",
+      groups: ["PATIENT"],
+    });
+
+    // Enumeration check: nonexistent email gives identical 200 shape
+    const unknownReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "nobody@example.com" })
+    );
+    expect(unknownReq.statusCode).toBe(200);
+    expect(JSON.parse(unknownReq.body).expiresInSeconds).toBe(300);
+
+    // Cooldown enforced at 60s even on nonexistent email
+    const cooldownReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "nobody@example.com" })
+    );
+    expect(cooldownReq.statusCode).toBe(429);
+
+    // Confirmed user requests OTP
+    const req1 = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "ravi@example.com" })
+    );
+    expect(req1.statusCode).toBe(200);
+    const { challengeId } = JSON.parse(req1.body);
+
+    // 3 wrong attempts lock the challenge
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const bad = await router(
+        apiEvent("POST", "/auth/otp/verify", {
+          challengeId,
+          email: "ravi@example.com",
+          otp: "999999",
+        })
+      );
+      expect(bad.statusCode).toBe(401);
+    }
+    const lockedSession = await users.getOtpSession(challengeId);
+    expect(lockedSession?.state).toBe("LOCKED");
+    expect(lockedSession?.encryptedSession).toBeUndefined();
+
+    // Advance 65s for fresh challenge & test 5-minute expiry
+    cognito.currentTimeEpoch += 65;
+    const req2 = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "ravi@example.com" })
+    );
+    const ch2 = JSON.parse(req2.body).challengeId;
+    const otp2 = cognito.emailProvider.extractLatestOtp("ravi@example.com")!;
+
+    cognito.currentTimeEpoch += 305; // > 5 min
+    const expiredRes = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId: ch2,
+        email: "ravi@example.com",
+        otp: otp2,
+      })
+    );
+    expect(expiredRes.statusCode).toBe(401);
+  });
+
+  it("prevents concurrent OTP verification races and blocks unapproved DOCTOR access", async () => {
+    await users.createUserProfile({
+      userId: "sub-p2",
+      name: "Neha",
+      email: "neha@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "sub-p2",
+      email: "neha@example.com",
+      name: "Neha",
+      groups: ["PATIENT"],
+    });
+
+    const reqRes = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "neha@example.com" })
+    );
+    const { challengeId } = JSON.parse(reqRes.body);
+    const otp = cognito.emailProvider.extractLatestOtp("neha@example.com")!;
+
+    cognito.verifyDelayMs = 20;
+    const [r1, r2] = await Promise.all([
+      router(
+        apiEvent("POST", "/auth/otp/verify", {
+          challengeId,
+          email: "neha@example.com",
+          otp,
+        })
+      ),
+      router(
+        apiEvent("POST", "/auth/otp/verify", {
+          challengeId,
+          email: "neha@example.com",
+          otp,
+        })
+      ),
+    ]);
+    const statuses = [r1.statusCode, r2.statusCode].sort();
+    expect(statuses).toEqual([200, 409]);
+
+    // Unapproved DOCTOR blocked at /me with 403
+    await users.createUserProfile({
+      userId: "sub-doc1",
+      name: "Dr. Pending",
+      email: "docpending@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "PENDING_APPROVAL",
+      doctorId: "doc-1",
+    });
+    cognito.tokens.set("doc-pending-atk", {
+      sub: "sub-doc1",
+      email: "docpending@example.com",
+      groups: ["DOCTOR"],
+      doctorId: "doc-1",
+    });
+
+    const docMe = await router(
+      apiEvent("GET", "/me", undefined, { Authorization: "Bearer doc-pending-atk" })
+    );
+    expect(docMe.statusCode).toBe(403);
+  });
+
+  it("supports registration code resend with 60s cooldown", async () => {
+    await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Sita",
+        email: "sita@example.com",
+      })
+    );
+    const resend1 = await router(
+      apiEvent("POST", "/auth/register/resend", { email: "sita@example.com" })
+    );
+    expect(resend1.statusCode).toBe(200);
+
+    const resend2 = await router(
+      apiEvent("POST", "/auth/register/resend", { email: "sita@example.com" })
+    );
+    expect(resend2.statusCode).toBe(429);
+
+    cognito.currentTimeEpoch += 65;
+    const resend3 = await router(
+      apiEvent("POST", "/auth/register/resend", { email: "sita@example.com" })
+    );
+    expect(resend3.statusCode).toBe(200);
+    const newCode = cognito.emailProvider.extractLatestOtp("sita@example.com")!;
+    expect(newCode).toBe("777888");
+  });
+});

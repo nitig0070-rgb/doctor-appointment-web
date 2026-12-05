@@ -38,16 +38,46 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 
 ---
 
-## 2. Cognito Email + OTP Authentication Flow
+## 2. Cognito Authentication & Email OTP Flows (Revised Separation)
 
-Both Web and Mobile use the same Cognito User Pool with **Passwordless Custom Authentication (`CUSTOM_AUTH`)**:
-1. **Registration (`POST /auth/register`):** Validates `name` & `email`, creates Cognito user (`PATIENT` group), saves `USER#<sub >` profile in DynamoDB, triggers OTP challenge.
-2. **Request OTP (`POST /auth/otp/request`):** Enforces DynamoDB rate limit & 60s resend cooldown, calls Cognito `InitiateAuth` (`CUSTOM_AUTH`).
-   - `DefineAuthChallenge` -> issues `CUSTOM_CHALLENGE`.
-   - `CreateAuthChallenge` -> generates CSPRNG 6-digit OTP (`crypto.randomInt`), stores HMAC-SHA256 hash + 5-min expiry + attempt counter in private challenge metadata, sends email via AWS SES (never returns OTP in response or logs).
-3. **Verify OTP (`POST /auth/otp/verify`):** Calls Cognito `RespondToAuthChallenge` (`VerifyAuthChallengeResponse` validates hashed OTP, expiry, max 3 attempts) and returns Cognito `AccessToken`, `IdToken`, `RefreshToken`, and user profile/role.
-4. **Local Development Mode (Before AWS Account Setup):**
-   - Local unit/integration tests use mocked Cognito/SES adapters behind an explicit `AuthProvider` interface — **clearly labeled test/local-mock only**, never shipped as a fake production login bypass.
+Registration email verification and passwordless login OTP are strictly separated. `PreSignUp` **never** sets `autoConfirmUser = true` or `autoVerifyEmail = true`, and `CUSTOM_AUTH` login is **never** attempted for an `UNCONFIRMED` user.
+
+### A. Registration Flow (`SignUp` -> Email Verification Code -> `ConfirmSignUp`)
+1. **Register (`POST /auth/register`):**
+   - Body: `{ "name": "string", "email": "string" }` (strict schema; any client-supplied `role` is rejected).
+   - Rate limit enforced by IP & email (`auth-register`).
+   - Backend calls Cognito `SignUp` with an internal CSPRNG high-entropy placeholder password (never stored, returned, or logged).
+   - `PreSignUp` trigger validates email shape and leaves `autoConfirmUser = false`, `autoVerifyEmail = false`. Cognito sends its verification code to the user's email and keeps status `UNCONFIRMED`.
+   - Backend stores `USER#<userSub>` (`PK=USER#<sub >, SK=PROFILE`, `GSI1PK=USERS#PATIENT`, `GSI2PK=EMAIL#<lowerEmail>`) in DynamoDB with `role: "PATIENT"`, `status: "UNCONFIRMED"`, `emailVerified: false`, `approvalStatus: "ACTIVE"`, writes a redacted audit record, and returns `201 Created`:
+     `{ "status": "CONFIRMATION_REQUIRED", "email": "<masked-or-normalized>", "message": "Verification code sent to email." }`
+2. **Resend Verification Code (`POST /auth/register/resend`):**
+   - Body: `{ "email": "string" }`. Enforces 60s email cooldown + rate limit; calls Cognito `ResendConfirmationCode`; returns uniform `200 OK` without enumerating accounts.
+3. **Confirm Email (`POST /auth/register/confirm`):**
+   - Body: `{ "email": "string", "code": "string" }`.
+   - Calls Cognito `ConfirmSignUp` (verifying email ownership).
+   - Backend adds user exclusively to Cognito group `PATIENT` (`AdminAddUserToGroup`), updates DynamoDB profile `status: "CONFIRMED"`, `emailVerified: true`, writes redacted audit entry (`USER_EMAIL_CONFIRMED`), and returns `200 OK`:
+     `{ "confirmed": true, "role": "PATIENT", "nextStep": "LOGIN_WITH_OTP" }`
+
+### B. Passwordless Login Flow (`CUSTOM_AUTH` Email OTP — Confirmed Users Only)
+1. **Request Login OTP (`POST /auth/otp/request`):**
+   - Body: `{ "email": "string" }`.
+   - Enforces **60-second email resend cooldown** (`OTP_COOLDOWN#<emailHash>`) + IP/email rate limit (`429 TOO_MANY_REQUESTS` with `retryAfterSeconds`).
+   - Checks account state: if user does not exist OR `status === "UNCONFIRMED"`, **never** calls `InitiateAuth(CUSTOM_AUTH)` and returns the exact same uniform `200 OK` response shape (`challengeId`, `expiresInSeconds: 300`, `cooldownSeconds: 60`, generic message) to prevent user enumeration.
+   - For confirmed accounts (`ACTIVE` or approved `DOCTOR`), calls Cognito `InitiateAuth` (`AuthFlow: "CUSTOM_AUTH"`):
+     - `DefineAuthChallenge`: allows up to **3** `CUSTOM_CHALLENGE` attempts; fails authentication after 3 failed attempts.
+     - `CreateAuthChallenge`: generates CSPRNG 6-digit OTP (`crypto.randomInt`), stores `HMAC-SHA256(OTP_HMAC_SECRET, email:nonce:otp)` + 5-min expiry (`expiresAt`) + `nonce` in `privateChallengeParameters`, and sends HTML-escaped email via AWS SES (never logs or returns OTP/hash/secret).
+   - Backend stores `OTP_SESSION#<challengeId>` in DynamoDB (`state: "ACTIVE"`, `attempts: 0`, `expiresAt`, `ttl`, `cognitoSession`) without exposing Cognito's raw session token to clients.
+2. **Verify Login OTP (`POST /auth/otp/verify`):**
+   - Body: `{ "challengeId": "string", "email": "string", "otp": "6-digit string" }`.
+   - Atomically locks `OTP_SESSION#<challengeId>` via conditional DynamoDB update (`state = "ACTIVE" -> "VERIFYING"`, checking `attempts < 3` and `expiresAt > now`), preventing **OTP replay** and **concurrent verification races**.
+   - Calls Cognito `RespondToAuthChallenge`:
+     - `VerifyAuthChallengeResponse` checks `now <= expiresAt` and validates the HMAC digest using equal-length buffer verification (`crypto.timingSafeEqual`).
+     - On success: transitions `OTP_SESSION` to `CONSUMED` (single-use), checks approved server-side role state (`DOCTOR` requires `approvalStatus === "APPROVED"`), writes redacted audit entry, and returns `{ accessToken, idToken, refreshToken, expiresIn, user }`.
+     - On invalid OTP: increments `attempts` (`>= 3` -> `LOCKED`, otherwise back to `ACTIVE`) and returns `401 UNAUTHORIZED` (`"Invalid or expired OTP"`).
+3. **Refresh Session (`POST /auth/refresh`):**
+   - Body: `{ "refreshToken": "string" }` -> calls Cognito `InitiateAuth` (`REFRESH_TOKEN_AUTH`), returns fresh tokens or `401 UNAUTHORIZED` on invalid/revoked token.
+4. **Current Profile (`GET /me`):**
+   - Requires valid Cognito JWT (`Authorization: Bearer <accessToken>`). Resolves role strictly from verified `cognito:groups` + DynamoDB profile (`403` if `DOCTOR` is not `APPROVED`).
 
 ---
 
@@ -67,11 +97,13 @@ Standard error envelope:
 
 | Domain | Method & Path | Auth / Role | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Auth** | `POST /auth/register` | Public (rate-limited) | Register `PATIENT` and send Email OTP |
-| **Auth** | `POST /auth/otp/request` | Public (rate-limited) | Initiate login OTP challenge |
-| **Auth** | `POST /auth/otp/verify` | Public (rate-limited) | Verify OTP, return Cognito tokens + profile |
-| **Auth** | `POST /auth/refresh` | Refresh token | Refresh session tokens |
-| **Auth** | `GET /me` | Any authenticated | Return verified user profile & role |
+| **Auth** | `POST /auth/register` | Public (rate-limited) | Register `PATIENT` (`UNCONFIRMED`) via Cognito `SignUp` |
+| **Auth** | `POST /auth/register/confirm` | Public (rate-limited) | Confirm email via `ConfirmSignUp` and assign `PATIENT` group |
+| **Auth** | `POST /auth/register/resend` | Public (60s cooldown) | Resend registration verification code (`ResendConfirmationCode`) |
+| **Auth** | `POST /auth/otp/request` | Public (60s cooldown) | Initiate `CUSTOM_AUTH` login OTP for confirmed accounts |
+| **Auth** | `POST /auth/otp/verify` | Public (atomic lock) | Verify OTP, prevent replay/races, return Cognito tokens + profile |
+| **Auth** | `POST /auth/refresh` | Refresh token | Refresh session tokens via `REFRESH_TOKEN_AUTH` |
+| **Auth** | `GET /me` | Any authenticated | Return verified user profile & server-enforced role |
 | **Doctors** | `GET /doctors?q=&specialty=&cursor=&limit=` | Any authenticated | Paginated search/filter of doctors |
 | **Doctors** | `GET /doctors/:doctorId/slots?date=` | Any authenticated | Available appointment slots for a date |
 | **Doctors** | `POST /doctor/slots` | `DOCTOR` (own) / `ADMIN` | Create or update availability slots |

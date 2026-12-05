@@ -52,10 +52,46 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     });
   });
 
-  it("defines Cognito PATIENT, DOCTOR, and ADMIN groups without hardcoded secrets", () => {
+  it("defines Cognito PATIENT, DOCTOR, and ADMIN groups without hardcoded secrets or circular Globals", () => {
     expect(template.Resources.PatientCognitoGroup?.Type).toBe("AWS::Cognito::UserPoolGroup");
     expect(template.Resources.DoctorCognitoGroup?.Type).toBe("AWS::Cognito::UserPoolGroup");
     expect(template.Resources.AdminCognitoGroup?.Type).toBe("AWS::Cognito::UserPoolGroup");
     expect(raw).not.toMatch(/rzp_live_|AKIA[0-9A-Z]{16}/);
+
+    const globals = (template as unknown as {
+      Globals: { Function: { Environment: { Variables: Record<string, unknown> } } };
+    }).Globals;
+    expect(globals.Function.Environment.Variables).toEqual({
+      NODE_OPTIONS: "--enable-source-maps",
+    });
+
+    const permissionNames = [
+      "CognitoPreSignUpInvokePermission",
+      "CognitoDefineAuthChallengeInvokePermission",
+      "CognitoCreateAuthChallengeInvokePermission",
+      "CognitoVerifyAuthChallengeInvokePermission",
+    ];
+    for (const permName of permissionNames) {
+      const perm = template.Resources[permName];
+      expect(perm?.Type).toBe("AWS::Lambda::Permission");
+      expect(perm?.Properties?.Principal).toBe("cognito-idp.amazonaws.com");
+      expect(perm?.Properties?.Action).toBe("lambda:InvokeFunction");
+    }
+
+    // Trigger functions must not have unnecessary DynamoDB/S3/Cognito permissions
+    expect(template.Resources.CognitoPreSignUpFunction?.Properties?.Policies).toBeUndefined();
+    expect(
+      template.Resources.CognitoDefineAuthChallengeFunction?.Properties?.Policies
+    ).toBeUndefined();
+
+    // KMS-encrypted Secrets Manager backing (never relying on NoEcho alone)
+    expect(template.Resources.ApplicationKmsKey?.Type).toBe("AWS::KMS::Key");
+    expect(
+      template.Resources.CognitoVerifyAuthChallengeFunction?.Properties?.KmsKeyArn
+    ).toBeDefined();
+    expect(
+      template.Resources.CognitoCreateAuthChallengeFunction?.Properties?.KmsKeyArn
+    ).toBeDefined();
+    expect(template.Resources.RestApiRouterFunction?.Properties?.KmsKeyArn).toBeDefined();
   });
 });
