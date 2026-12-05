@@ -165,6 +165,34 @@ export class LocalCognitoTestHarness implements CognitoAuthProvider, JwtVerifier
     }
   }
 
+  async removeUserFromGroup(params: { username: string; group: UserRole }): Promise<void> {
+    const user = this.users.get(params.username.trim().toLowerCase());
+    if (!user) throw new Error("UserNotFoundException");
+    user.groups = user.groups.filter((g) => g !== params.group);
+  }
+
+  async adminCreateUser(params: {
+    email: string;
+    name: string;
+  }): Promise<{ userSub: string; created: boolean }> {
+    const emailLower = params.email.trim().toLowerCase();
+    const existing = this.users.get(emailLower);
+    if (existing) {
+      return { userSub: existing.sub, created: false };
+    }
+    const sub = `sub-${randomUUID()}`;
+    this.users.set(emailLower, {
+      sub,
+      email: emailLower,
+      name: params.name,
+      confirmed: true,
+      emailVerified: true,
+      confirmationCode: "000000",
+      groups: [],
+    });
+    return { userSub: sub, created: true };
+  }
+
   private async runChallengeCycle(
     user: MockCognitoUser,
     history: Array<{ challengeName: "CUSTOM_CHALLENGE"; challengeResult: boolean }>

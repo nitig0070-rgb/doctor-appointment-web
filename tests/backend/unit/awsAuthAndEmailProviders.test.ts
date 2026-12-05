@@ -46,6 +46,27 @@ describe("AwsSesEmailProvider & AwsCognitoAuthProvider SDK wrappers", () => {
     sendMock.mockResolvedValueOnce({});
     await cognito.addUserToGroup({ username: "a@b.com", group: "PATIENT" });
 
+    sendMock.mockResolvedValueOnce({});
+    await cognito.removeUserFromGroup({ username: "a@b.com", group: "DOCTOR" });
+
+    sendMock.mockResolvedValueOnce({
+      User: { Attributes: [{ Name: "sub", Value: "sub-doc-1" }] },
+    });
+    expect(
+      await cognito.adminCreateUser({ email: "doc@b.com", name: "Dr. One" })
+    ).toEqual({ userSub: "sub-doc-1", created: true });
+
+    const existsErr = Object.assign(new Error("exists"), {
+      name: "UsernameExistsException",
+    });
+    sendMock.mockRejectedValueOnce(existsErr);
+    sendMock.mockResolvedValueOnce({
+      UserAttributes: [{ Name: "sub", Value: "sub-doc-1" }],
+    });
+    expect(
+      await cognito.adminCreateUser({ email: "doc@b.com", name: "Dr. One" })
+    ).toEqual({ userSub: "sub-doc-1", created: false });
+
     sendMock.mockResolvedValueOnce({ Session: "sess-1" });
     expect(await cognito.initiateCustomAuth({ email: "a@b.com" })).toEqual({
       session: "sess-1",

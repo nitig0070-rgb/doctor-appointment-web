@@ -332,7 +332,7 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
           throw new AppError(409, "CONFLICT", "TransactionCanceledException");
         }
         staged.set(k, cloneItem(op.put.item));
-      } else {
+      } else if ("update" in op) {
         const k = makeKey(op.update.key.PK, op.update.key.SK);
         const existing = staged.get(k);
         if (
@@ -355,6 +355,20 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
             op.update.expressionAttributeValues
           )
         );
+      } else {
+        const k = makeKey(op.delete.key.PK, op.delete.key.SK);
+        const existing = staged.get(k);
+        if (
+          !checkCondition(
+            existing,
+            op.delete.conditionExpression,
+            op.delete.expressionAttributeNames,
+            op.delete.expressionAttributeValues
+          )
+        ) {
+          throw new AppError(409, "CONFLICT", "TransactionCanceledException");
+        }
+        staged.delete(k);
       }
     }
 
