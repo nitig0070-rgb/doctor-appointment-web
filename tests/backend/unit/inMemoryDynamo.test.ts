@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { queryWithFilterPagination } from "../../../backend/src/repositories/dynamoAdapter.js";
 import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
 
 describe("InMemoryDynamoDbAdapter semantics", () => {
@@ -31,7 +32,7 @@ describe("InMemoryDynamoDbAdapter semantics", () => {
     expect(await db.get({ PK: "USER#1", SK: "PROFILE" })).toBeNull();
   });
 
-  it("supports GSI1 cursor pagination and FilterExpression across 120 items", async () => {
+  it("matches DynamoDB Limit-before-filter semantics and paginates without skipping items", async () => {
     const db = new InMemoryDynamoDbAdapter();
 
     for (let i = 1; i <= 120; i += 1) {
@@ -48,7 +49,8 @@ describe("InMemoryDynamoDbAdapter semantics", () => {
       });
     }
 
-    const page1 = await db.query({
+    // Raw query Limit=25 evaluates 25 candidates -> returns ~12 CONFIRMED matches + LastEvaluatedKey
+    const rawPage = await db.query({
       indexName: "GSI1",
       keyConditionExpression: "GSI1PK = :pk",
       filterExpression: "#s = :status",
@@ -56,30 +58,63 @@ describe("InMemoryDynamoDbAdapter semantics", () => {
       expressionAttributeValues: { ":pk": "APPTS#ALL", ":status": "CONFIRMED" },
       limit: 25,
     });
+    expect(rawPage.items.length).toBeLessThan(25);
+    expect(rawPage.lastEvaluatedKey).toBeDefined();
 
+    // queryWithFilterPagination walks pages cleanly until full 25 items collected with zero skips
+    const page1 = await queryWithFilterPagination(db, {
+      indexName: "GSI1",
+      keyConditionExpression: "GSI1PK = :pk",
+      filterExpression: "#s = :status",
+      expressionAttributeNames: { "#s": "status" },
+      expressionAttributeValues: { ":pk": "APPTS#ALL", ":status": "CONFIRMED" },
+      limit: 25,
+    });
     expect(page1.items).toHaveLength(25);
-    expect(page1.lastEvaluatedKey).toBeDefined();
+    expect(page1.hasMore).toBe(true);
+    expect(page1.pageBudgetExhausted).toBe(false);
 
-    const page2 = await db.query({
+    const page2 = await queryWithFilterPagination(db, {
       indexName: "GSI1",
       keyConditionExpression: "GSI1PK = :pk",
       filterExpression: "#s = :status",
       expressionAttributeNames: { "#s": "status" },
       expressionAttributeValues: { ":pk": "APPTS#ALL", ":status": "CONFIRMED" },
       limit: 25,
-      exclusiveStartKey: page1.lastEvaluatedKey,
+      cursor: page1.nextCursor,
     });
-
     expect(page2.items).toHaveLength(25);
     expect(page2.items[0]?.PK).not.toBe(page1.items[24]?.PK);
+
+    // Exhausting page budget signals pageBudgetExhausted=true with resumable nextCursor
+    const sparseBudget = await queryWithFilterPagination(db, {
+      indexName: "GSI1",
+      keyConditionExpression: "GSI1PK = :pk",
+      filterExpression: "#s = :status",
+      expressionAttributeNames: { "#s": "status" },
+      expressionAttributeValues: { ":pk": "APPTS#ALL", ":status": "REJECTED" },
+      limit: 5,
+      maxPages: 2,
+    });
+    expect(sparseBudget.items).toHaveLength(0);
+    expect(sparseBudget.hasMore).toBe(true);
+    expect(sparseBudget.pageBudgetExhausted).toBe(true);
+    expect(sparseBudget.nextCursor).toBeDefined();
   });
 
-  it("rolls back all transactWrite mutations when any condition fails", async () => {
+  it("rolls back transactWrite, rejects duplicate keys, and emits CancellationReasons", async () => {
     const db = new InMemoryDynamoDbAdapter();
     await db.put({ item: { PK: "SLOT#1", SK: "META", booked: true } });
 
     await expect(
       db.transactWrite([
+        { put: { item: { PK: "DUP#1", SK: "META" } } },
+        { put: { item: { PK: "DUP#1", SK: "META" } } },
+      ])
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    try {
+      await db.transactWrite([
         {
           put: {
             item: { PK: "APPT#1", SK: "META" },
@@ -95,8 +130,14 @@ describe("InMemoryDynamoDbAdapter semantics", () => {
             expressionAttributeValues: { ":true": true, ":false": false },
           },
         },
-      ])
-    ).rejects.toMatchObject({ statusCode: 409 });
+      ]);
+      expect.fail("Expected TransactionCanceledException");
+    } catch (err) {
+      expect(err).toMatchObject({
+        statusCode: 409,
+        details: { cancellationReasons: ["None", "ConditionalCheckFailed"] },
+      });
+    }
 
     expect(await db.get({ PK: "APPT#1", SK: "META" })).toBeNull();
   });

@@ -81,11 +81,26 @@ function matchesFilter(
       continue;
     }
 
-    const eqMatch = clause.match(/^([#\w]+)\s*=\s*(:\w+)$/);
-    if (eqMatch) {
-      const attr = resolveName(eqMatch[1]!, names);
-      const expected = values?.[eqMatch[2]!];
-      if (item[attr] !== expected) return false;
+    const cmpMatch = clause.match(/^([#\w]+)\s*(=|<|>|<=|>=)\s*(:\w+)$/);
+    if (cmpMatch) {
+      const attr = resolveName(cmpMatch[1]!, names);
+      const op = cmpMatch[2]!;
+      const expected = values?.[cmpMatch[3]!];
+      const actual = item[attr];
+      if (op === "=") {
+        if (actual !== expected) return false;
+        continue;
+      }
+      if (
+        (typeof actual !== "number" && typeof actual !== "string") ||
+        typeof actual !== typeof expected
+      ) {
+        return false;
+      }
+      if (op === "<" && !(actual < (expected as typeof actual))) return false;
+      if (op === ">" && !(actual > (expected as typeof actual))) return false;
+      if (op === "<=" && !(actual <= (expected as typeof actual))) return false;
+      if (op === ">=" && !(actual >= (expected as typeof actual))) return false;
       continue;
     }
 
@@ -216,19 +231,17 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
     const pkAttr = options.indexName ? `${options.indexName}PK` : "PK";
     const skAttr = options.indexName ? `${options.indexName}SK` : "SK";
 
-    const parts = options.keyConditionExpression
-      .split(/\s+AND\s+/i)
-      .map((p) => p.trim());
-
-    const pkClause = parts[0]?.match(/^([#\w]+)\s*=\s*(:\w+)$/);
-    if (!pkClause) {
+    const fullMatch = options.keyConditionExpression
+      .trim()
+      .match(/^([#\w]+)\s*=\s*(:\w+)(?:\s+AND\s+(.+))?$/i);
+    if (!fullMatch) {
       throw new Error(`Unsupported KeyConditionExpression: ${options.keyConditionExpression}`);
     }
-    const pkVal = options.expressionAttributeValues[pkClause[2]!];
+    const pkVal = options.expressionAttributeValues[fullMatch[2]!];
 
     let skPredicate: (sk: string) => boolean = () => true;
-    if (parts[1]) {
-      const skClause = parts[1];
+    if (fullMatch[3]) {
+      const skClause = fullMatch[3].trim();
       const eqMatch = skClause.match(/^([#\w]+)\s*=\s*(:\w+)$/);
       const beginsMatch = skClause.match(/^begins_with\(\s*([#\w]+)\s*,\s*(:\w+)\s*\)$/i);
       const betweenMatch = skClause.match(
@@ -279,9 +292,12 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
     const filtered: T[] = [];
     let lastEvaluatedItem: DynamoItem | undefined;
     const limit = options.limit ?? candidates.length;
+    let evaluatedCount = 0;
 
+    // Match real DynamoDB Query Limit semantics: Limit bounds candidates evaluated before FilterExpression
     for (let i = startIdx; i < candidates.length; i += 1) {
       const item = candidates[i]!;
+      evaluatedCount += 1;
       if (
         matchesFilter(
           item,
@@ -292,7 +308,7 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
       ) {
         filtered.push(cloneItem(item) as T);
       }
-      if (filtered.length >= limit && i < candidates.length - 1) {
+      if (evaluatedCount >= limit && i < candidates.length - 1) {
         lastEvaluatedItem = item;
         break;
       }
@@ -315,8 +331,33 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
   }
 
   async transactWrite(operations: TransactOperation[]): Promise<void> {
-    // Validate all operations before mutating state
+    if (operations.length > 100) {
+      throw new AppError(400, "BAD_REQUEST", "ValidationException: Too many items in TransactWriteItems");
+    }
+
+    const seenKeys = new Set<string>();
+    for (const op of operations) {
+      const keyStr =
+        "put" in op
+          ? makeKey(op.put.item.PK, op.put.item.SK)
+          : "update" in op
+          ? makeKey(op.update.key.PK, op.update.key.SK)
+          : makeKey(op.delete.key.PK, op.delete.key.SK);
+      if (seenKeys.has(keyStr)) {
+        throw new AppError(
+          400,
+          "BAD_REQUEST",
+          "ValidationException: Transaction request cannot include multiple operations on one item"
+        );
+      }
+      seenKeys.add(keyStr);
+    }
+
+    // Evaluate all conditions to produce accurate DynamoDB CancellationReasons
     const staged = new Map(this.store);
+    const cancellationReasons: string[] = [];
+    let failed = false;
+
     for (const op of operations) {
       if ("put" in op) {
         const k = makeKey(op.put.item.PK, op.put.item.SK);
@@ -329,9 +370,12 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
             op.put.expressionAttributeValues
           )
         ) {
-          throw new AppError(409, "CONFLICT", "TransactionCanceledException");
+          cancellationReasons.push("ConditionalCheckFailed");
+          failed = true;
+        } else {
+          cancellationReasons.push("None");
+          staged.set(k, cloneItem(op.put.item));
         }
-        staged.set(k, cloneItem(op.put.item));
       } else if ("update" in op) {
         const k = makeKey(op.update.key.PK, op.update.key.SK);
         const existing = staged.get(k);
@@ -343,18 +387,21 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
             op.update.expressionAttributeValues
           )
         ) {
-          throw new AppError(409, "CONFLICT", "TransactionCanceledException");
+          cancellationReasons.push("ConditionalCheckFailed");
+          failed = true;
+        } else {
+          cancellationReasons.push("None");
+          staged.set(
+            k,
+            applyUpdate(
+              existing,
+              op.update.key,
+              op.update.updateExpression,
+              op.update.expressionAttributeNames,
+              op.update.expressionAttributeValues
+            )
+          );
         }
-        staged.set(
-          k,
-          applyUpdate(
-            existing,
-            op.update.key,
-            op.update.updateExpression,
-            op.update.expressionAttributeNames,
-            op.update.expressionAttributeValues
-          )
-        );
       } else {
         const k = makeKey(op.delete.key.PK, op.delete.key.SK);
         const existing = staged.get(k);
@@ -366,10 +413,19 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
             op.delete.expressionAttributeValues
           )
         ) {
-          throw new AppError(409, "CONFLICT", "TransactionCanceledException");
+          cancellationReasons.push("ConditionalCheckFailed");
+          failed = true;
+        } else {
+          cancellationReasons.push("None");
+          staged.delete(k);
         }
-        staged.delete(k);
       }
+    }
+
+    if (failed) {
+      throw new AppError(409, "CONFLICT", "TransactionCanceledException", {
+        cancellationReasons,
+      });
     }
 
     this.store.clear();
