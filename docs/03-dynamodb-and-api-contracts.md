@@ -24,7 +24,9 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | **Appointment (Status Index)** | `APPT_STATUS#<status>` | `DATE#<slotDate>#<apptId>` | — | — | — | — |
 | **Medical Report Metadata** | `APPT#<apptId>` | `REPORT#<reportId>` | `PATIENT_REPORTS#<patientId>` | `CREATED#<createdAt>#<reportId>` | — | — |
 | **Report Cleanup / Expiry Task** | `REPORT_CLEANUP#PENDING` | `TASK#<expiresAt>#<reportId>` | — | — | — | — |
-| **Prescription** | `APPT#<apptId>` | `PRESCRIPTION#<rxId>` | `PATIENT_RX#<patientId>` | `CREATED#<createdAt>#<rxId>` | — | — |
+| **Prescription Lock** | `APPT_RX_LOCK#<apptId>` | `META` | — | — | — | — |
+| **Prescription (Head)** | `APPT#<apptId>` | `PRESCRIPTION#<rxId>` | `PATIENT_RX#<patientId>` | `DATE#<prescribedDate>#<rxId>` | `DOCTOR_RX#<doctorId>` | `DATE#<prescribedDate>#<rxId>` |
+| **Prescription Version** | `APPT#<apptId>` | `PRESCRIPTION_VER#<rxId>#<vPadded>` | — | — | — | — |
 | **Payment / Refund** | `APPT#<apptId>` | `PAYMENT#<paymentId>` | `PAYMENTS#ALL` | `CREATED#<createdAt>#<paymentId>` | `RAZORPAY#<razorpayOrderId>` | `META` |
 | **In-App Notification** | `USER#<userId>` | `NOTIF#<createdAt>#<notifId>` | — | — | — | — |
 | **Audit Log** | `AUDIT#<YYYY-MM-DD>` | `TS#<createdAt>#<auditId>` | `AUDIT#ACTOR#<actorId>` | `TS#<createdAt>#<auditId>` | `AUDIT#ENTITY#<entityId>` | `TS#<createdAt>#<auditId>` |
@@ -135,8 +137,12 @@ Standard error envelope:
 | **Reports** | `POST /appointments/:apptId/reports/confirm` | `PATIENT` (owner) | Atomic `PENDING_UPLOAD -> CONFIRMING -> CONFIRMED` (or idempotent `200` if confirmed), verify S3 size & magic bytes, promote to immutable `validated/` key |
 | **Reports** | `GET /appointments/:apptId/reports` | `PATIENT` (owner) / Assigned approved `DOCTOR` / `ADMIN` (metadata) | List sanitized `CONFIRMED` report metadata (no internal S3 keys/bucket names) |
 | **Reports** | `GET /appointments/:apptId/reports/:reportId/download-url` | `PATIENT` (owner) / Assigned approved `DOCTOR` (**`ADMIN` blocked `403`**) | Authorize caller & `CONFIRMED` state, return 60s attachment GET URL for validated immutable object |
-| **Prescriptions** | `POST /appointments/:apptId/prescriptions` | Assigned `DOCTOR` | Add prescription + notify patient (in-app + email) |
-| **Prescriptions** | `GET /appointments/:apptId/prescriptions` | Owner / Assigned `DOCTOR` | View prescriptions |
+| **Prescriptions** | `POST /appointments/:apptId/prescriptions` | Assigned approved `DOCTOR` (`CONFIRMED` appt only) | Create canonical prescription v1 (`6`-item conditional tx + atomic `AuditRepository` log + `Idempotency-Key`) |
+| **Prescriptions** | `POST /appointments/:apptId/prescriptions/:prescriptionId/amend` | Assigned approved `DOCTOR` (`CONFIRMED` appt only) | Append immutable prescription version `vN+1` via `expectedVersion` CAS (`5`-item tx) |
+| **Prescriptions** | `GET /appointments/:apptId/prescriptions` | Owning `PATIENT` / Assigned `DOCTOR` (Full) / `ADMIN` (Metadata) | List prescription(s) for appointment (base-table authorized; retained readable after cancellation) |
+| **Prescriptions** | `GET /appointments/:apptId/prescriptions/:prescriptionId` | Owning `PATIENT` / Assigned `DOCTOR` (Full) / `ADMIN` (Metadata) | Get canonical prescription head (clinical content redacted for `ADMIN`) |
+| **Prescriptions** | `GET /appointments/:apptId/prescriptions/:prescriptionId/versions` | Owning `PATIENT` / Assigned `DOCTOR` (Full) / `ADMIN` (Metadata) | Paginated immutable version history (`PRESCRIPTION_VER#`) |
+| **Prescriptions** | `GET /prescriptions?from=&to=&q=&cursor=&limit=` | `PATIENT` (`GSI1`) / Approved `DOCTOR` (`GSI2`) (`ADMIN` `403`) | Role-scoped paginated listing with mandatory base-table authorization check |
 | **Payments** | `POST /appointments/:apptId/payments/order` | `PATIENT` (owner) | Create Razorpay Test order |
 | **Payments** | `POST /appointments/:apptId/payments/verify` | `PATIENT` (owner) | Verify Razorpay HMAC signature server-side (`PAID`) |
 | **Payments** | `POST /appointments/:apptId/payments/fail` | `PATIENT` (owner) | Record failed payment state & notify |

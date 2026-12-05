@@ -55,9 +55,29 @@
 
 ---
 
-## Increment 6 — Private S3 Medical Report Uploads, Lease Recovery & Unified REST Router (Implemented & Tested Locally)
+## Increment 6 — Private S3 Medical Report Uploads, Lease Recovery & Unified REST Router (Committed & Pushed)
+- **Commits Pushed to `origin/main` (`doctor-appointment-web`):**
+  1. `feb0fe5` — `feat(reports): implement private S3 uploads, immutable report confirmation, cleanup recovery, and REST routes`
+  2. `95262b5` — `test(reports): add S3 security, cleanup recovery, RBAC, and REST routing tests`
+- **Cumulative Meaningful Commits (Both Repos):** `20` (`doctor-appointment-web`) + `6` (`doctor-appointment-mobile`) = **26 commits**.
 
-### Key Security, Immutability & Cleanup Decisions
+---
+
+## Increment 7 — Prescriptions Management (Implemented & Tested Locally — Pending Review)
+
+### Key Architectural, Concurrency & Privacy Decisions
+1. **Canonical Prescription & Append-Only Immutable Versions (`APPT_RX_LOCK#<apptId>`, `PRESCRIPTION#<rxId>`, `PRESCRIPTION_VER#<rxId>#<vPadded>`):**
+   - Enforces exactly one canonical prescription per appointment (`rx_<cleanApptId>`), locked in dedicated partition `APPT_RX_LOCK#<apptId> / META` with `ConditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)"`.
+   - Issued versions (`0001`, `0002`, ...) are stored as immutable version snapshots (`ConditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)"`); amendments never overwrite historical versions silently and require `expectedVersion` CAS + `amendmentReason`.
+2. **`ConditionCheck` Interlocks Across Appointments, Doctors & Atomic Audits (`src/repositories/dynamoAdapter.ts`, `src/repositories/prescriptionRepository.ts`):**
+   - Extended `TransactOperation` (`AwsDynamoDbAdapter` + `InMemoryDynamoDbAdapter`) with `ConditionCheck` while enforcing distinct `(PK, SK)` targets per transaction.
+   - Create (`6` distinct keys) and Amend (`5` distinct keys) execute `ConditionCheck` on `APPT#<apptId>/META` (`#st = :confirmed AND #doc = :doctorId`) and `DOCTOR#<doctorId>/PROFILE` (`#ap = :approved`), paired with `AuditRepository.buildRecordOperation` in the same `TransactWriteItems` call so concurrent appointment cancellation (`409 CONFLICT`), doctor suspension (`403 FORBIDDEN`), or duplicate creation (`409 CONFLICT`) serialize cleanly without partial writes or duplicate audits.
+3. **Lifecycle Retention, Base-Table Authorization & Admin Privacy:**
+   - Creation and amendments are restricted strictly to `CONFIRMED` appointments (`409` on `COMPLETED`, `PENDING`, `REJECTED`, `CANCELLED`), while previously issued prescriptions remain readable (`200`) by owning `PATIENT` and assigned `APPROVED` `DOCTOR` even after cancellation.
+   - `ADMIN` receives sanitized metadata only (`medicineCount`, dates, IDs) across appointment-scoped list/get/`versions`, never clinical `medicines`, `diagnosisSummary`, `clinicalNotes`, `followUpDate`, or `amendmentReason` (`403` on `/prescriptions` global search).
+   - `GSI1` (`PATIENT_RX#`) and `GSI2` (`DOCTOR_RX#`) queries cross-verify every candidate item against authoritative base-table `APPT#<apptId>/META` and `PRESCRIPTION#<rxId>` records before returning results.
+
+### Key Security, Immutability & Cleanup Decisions (Increment 6)
 1. **Immutable Validated Uploads (`staging/` -> `validated/` + `If-None-Match: *`):**
    - Original sanitized filenames live in DynamoDB metadata only—never in S3 keys.
    - Pre-signed PUT targets `staging/reports/<apptId>/<reportId>.<ext>` with `If-None-Match: "*"` (preventing PUT URL reuse/overwrites).
@@ -121,3 +141,7 @@
    - Before executing the mutation, `IdempotencyService` runs a conditional DynamoDB `Put` (`attribute_not_exists(PK)`). If the retry sends the same `Idempotency-Key` and identical payload hash after completion, the stored response is replayed without creating a second appointment; if the payload differs, `409 Conflict` is returned.
 2. **Why store Rate-Limit counters in DynamoDB with TTL instead of an in-memory JavaScript `Map`?**
    - AWS Lambda functions scale across multiple stateless execution environments and recycle between invocations; an in-memory `Map` would not share counters across concurrent Lambdas, whereas DynamoDB atomic `ADD` provides shared distributed rate limiting with automatic TTL cleanup.
+3. **Why use `ConditionCheck` on `APPT#<apptId>/META` and `DOCTOR#<doctorId>/PROFILE` inside Prescription transactions instead of pre-checks alone?**
+   - Pre-reads before a write suffer from TOCTOU races if an Admin suspends the doctor or a patient cancels the appointment in parallel. Adding DynamoDB `ConditionCheck` operations on those exact authoritative base records serializes prescription creation/amendment atomically against cancellation (`TransitionStatus`) and suspension (`UpdateApproval`), guaranteeing at most one side wins.
+4. **Why separate `APPT_RX_LOCK#<apptId>/META` from `APPT#<apptId>` and verify GSI reads against base keys?**
+   - Giving the lock its own key namespace (`PK = APPT_RX_LOCK#<apptId>, SK = META`) avoids partition/key-existence confusion on shared `APPT#` partitions, while cross-checking `GSI1`/`GSI2` candidates against base `APPT#<apptId>/META` prevents eventual-consistency lag or stale projections from bypassing patient ownership or doctor approval rules.

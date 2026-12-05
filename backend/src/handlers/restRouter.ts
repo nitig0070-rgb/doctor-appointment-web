@@ -3,6 +3,7 @@ import { loadBackendConfig } from "../config/env.js";
 import { createAppointmentRoutes } from "../handlers/appointmentRoutes.js";
 import { createAuthRoutes } from "../handlers/authRoutes.js";
 import { createDoctorRoutes } from "../handlers/doctorRoutes.js";
+import { createPrescriptionRoutes } from "../handlers/prescriptionRoutes.js";
 import { createReportRoutes } from "../handlers/reportRoutes.js";
 import { createCognitoJwtVerifier, type JwtVerifier } from "../middleware/auth.js";
 import { createApiRouter, type RouteDefinition } from "../middleware/http.js";
@@ -14,11 +15,13 @@ import { AuditRepository } from "../repositories/auditRepository.js";
 import { DoctorRepository } from "../repositories/doctorRepository.js";
 import { AwsDynamoDbAdapter } from "../repositories/dynamoAdapter.js";
 import { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import { PrescriptionRepository } from "../repositories/prescriptionRepository.js";
 import { ReportRepository } from "../repositories/reportRepository.js";
 import { UserRepository } from "../repositories/userRepository.js";
 import { AppointmentService } from "../services/appointmentService.js";
 import { AuthService } from "../services/authService.js";
 import { DoctorService } from "../services/doctorService.js";
+import { PrescriptionService } from "../services/prescriptionService.js";
 import { ReportService } from "../services/reportService.js";
 
 export interface RestRouterDependencies {
@@ -26,6 +29,7 @@ export interface RestRouterDependencies {
   doctorService: DoctorService;
   appointmentService: AppointmentService;
   reportService: ReportService;
+  prescriptionService: PrescriptionService;
   jwtVerifier: JwtVerifier;
   corsOrigin: string;
 }
@@ -33,7 +37,11 @@ export interface RestRouterDependencies {
 export function buildRestRoutes(
   deps: Pick<
     RestRouterDependencies,
-    "authService" | "doctorService" | "appointmentService" | "reportService"
+    | "authService"
+    | "doctorService"
+    | "appointmentService"
+    | "reportService"
+    | "prescriptionService"
   >
 ): RouteDefinition[] {
   return [
@@ -41,6 +49,7 @@ export function buildRestRoutes(
     ...createDoctorRoutes(deps.doctorService),
     ...createAppointmentRoutes(deps.appointmentService),
     ...createReportRoutes(deps.reportService),
+    ...createPrescriptionRoutes(deps.prescriptionService),
   ];
 }
 
@@ -74,6 +83,7 @@ function createDefaultDependencies(): RestRouterDependencies {
   const appointments = new AppointmentRepository(db, doctors);
   const reports = new ReportRepository(db);
   const audit = new AuditRepository(db);
+  const prescriptions = new PrescriptionRepository(db, audit);
   const idempotency = new IdempotencyService(db);
   const rateLimiter = new RateLimiter(db);
 
@@ -106,6 +116,16 @@ function createDefaultDependencies(): RestRouterDependencies {
     audits: audit,
     rateLimiter,
   });
+  const prescriptionService = new PrescriptionService({
+    prescriptions,
+    appointments,
+    doctors,
+    doctorService,
+    reports,
+    audits: audit,
+    idempotency,
+    rateLimiter,
+  });
 
   const jwtVerifier = createCognitoJwtVerifier({
     userPoolId: config.COGNITO_USER_POOL_ID,
@@ -117,6 +137,7 @@ function createDefaultDependencies(): RestRouterDependencies {
     doctorService,
     appointmentService,
     reportService,
+    prescriptionService,
     jwtVerifier,
     corsOrigin: config.ALLOWED_CORS_ORIGIN,
   };

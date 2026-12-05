@@ -24,6 +24,14 @@ const SENSITIVE_AUDIT_KEYS = new Set([
   "finalkey",
   "validatedkey",
   "bucketname",
+  "medicines",
+  "clinicalnotes",
+  "diagnosissummary",
+  "diagnosis",
+  "dosage",
+  "instructions",
+  "amendmentreason",
+  "prescriptioncontent",
   "secret",
   "signature",
   "razorpay_signature",
@@ -78,7 +86,15 @@ export function redactSensitiveAuditFields(
 export class AuditRepository {
   constructor(private readonly db: DynamoDbAdapter) {}
 
-  async record(input: RecordAuditInput): Promise<AuditRecord> {
+  buildRecordOperation(input: RecordAuditInput): {
+    item: AuditRecord;
+    operation: {
+      put: {
+        item: AuditRecord;
+        conditionExpression: string;
+      };
+    };
+  } {
     const now = input.now ?? new Date();
     const createdAt = now.toISOString();
     const datePart = createdAt.slice(0, 10);
@@ -106,10 +122,20 @@ export class AuditRepository {
       createdAt,
     };
 
-    await this.db.put({
+    return {
       item,
-      conditionExpression: "attribute_not_exists(PK)",
-    });
+      operation: {
+        put: {
+          item,
+          conditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)",
+        },
+      },
+    };
+  }
+
+  async record(input: RecordAuditInput): Promise<AuditRecord> {
+    const { item, operation } = this.buildRecordOperation(input);
+    await this.db.put(operation.put);
     return item;
   }
 
