@@ -8,6 +8,7 @@ import type {
   DoctorRepository,
   DoctorSlotRecord,
 } from "../repositories/doctorRepository.js";
+import type { NotificationOutboxEventInput } from "../repositories/notificationRepository.js";
 import type { UserRepository } from "../repositories/userRepository.js";
 import { safeTextSchema } from "../security/sanitize.js";
 import { AppError, type AuthenticatedUser } from "../types/common.js";
@@ -87,8 +88,18 @@ export class DoctorService {
       cognito: CognitoAuthProvider;
       audit: AuditRepository;
       nowSeconds?: () => number;
+      onNotificationOutboxCreated?: (outboxId: string) => Promise<void>;
     }
   ) {}
+
+  private async emitOutboxSafely(outboxId: string): Promise<void> {
+    if (!this.deps.onNotificationOutboxCreated) return;
+    try {
+      await this.deps.onNotificationOutboxCreated(outboxId);
+    } catch {
+      // Outbox event is durably persisted; recovery worker handles retry
+    }
+  }
 
   private nowEpoch(): number {
     return this.deps.nowSeconds ? this.deps.nowSeconds() : Math.floor(Date.now() / 1000);
@@ -231,6 +242,19 @@ export class DoctorService {
       return doctor;
     }
 
+    const approvalOutboxId = `obx_doc_${doctor.doctorId}_v${doctor.version + 1}`;
+    const approvalNowEpoch = this.nowEpoch();
+    const approvalOutboxEvent: NotificationOutboxEventInput = {
+      outboxId: approvalOutboxId,
+      eventType:
+        input.approvalStatus === "APPROVED" ? "DOCTOR_APPROVED" : "DOCTOR_SUSPENDED",
+      sourceEventKey: `DOCTOR_${input.approvalStatus}:${doctor.doctorId}:v${doctor.version + 1}`,
+      doctorId: doctor.doctorId,
+      doctorUserId: doctor.userId,
+      occurredAt: nowIso,
+      nowEpoch: approvalNowEpoch,
+    };
+
     if (input.approvalStatus === "APPROVED") {
       // Step 1: Add DOCTOR group in Cognito first; DynamoDB stays unapproved until Cognito succeeds
       await retryWithBounds(() =>
@@ -248,6 +272,7 @@ export class DoctorService {
           approvalStatus: "APPROVED",
           expectedVersion: doctor.version,
           nowIso,
+          outboxEvent: approvalOutboxEvent,
         });
       } catch (dbErr) {
         // Compensate Cognito group addition; persist durable pending-sync task if compensation fails
@@ -299,6 +324,7 @@ export class DoctorService {
         requestId: meta.requestId,
         now: new Date(nowIso),
       });
+      await this.emitOutboxSafely(approvalOutboxId);
     } else {
       // Suspend in DynamoDB first so access is immediately revoked regardless of Cognito sync
       await this.deps.doctors.updateApprovalTransaction({
@@ -307,6 +333,7 @@ export class DoctorService {
         approvalStatus: "SUSPENDED",
         expectedVersion: doctor.version,
         nowIso,
+        outboxEvent: approvalOutboxEvent,
       });
 
       let cognitoSyncPending = false;
@@ -347,6 +374,7 @@ export class DoctorService {
         requestId: meta.requestId,
         now: new Date(nowIso),
       });
+      await this.emitOutboxSafely(approvalOutboxId);
     }
 
     return (await this.deps.doctors.getDoctorById(doctorId))!;

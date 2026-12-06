@@ -5,6 +5,7 @@ import type { AppointmentRecord, AppointmentRepository } from "../repositories/a
 import type { AuditRepository } from "../repositories/auditRepository.js";
 import type { DoctorRepository } from "../repositories/doctorRepository.js";
 import type { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import type { NotificationOutboxEventInput } from "../repositories/notificationRepository.js";
 import {
   canonicalPrescriptionId,
   type MedicineItem,
@@ -270,9 +271,19 @@ export class PrescriptionService {
       rateLimiter?: RateLimiter;
       nowSeconds?: () => number;
       onPrescriptionChanged?: (event: PrescriptionChangedEvent) => Promise<void>;
+      onNotificationOutboxCreated?: (outboxId: string) => Promise<void>;
     }
   ) {
     this.nowSeconds = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  }
+
+  private async emitOutboxSafely(outboxId: string): Promise<void> {
+    if (!this.deps.onNotificationOutboxCreated) return;
+    try {
+      await this.deps.onNotificationOutboxCreated(outboxId);
+    } catch {
+      // Outbox event is durably persisted; recovery worker handles retry
+    }
   }
 
   private nowIso(epochSeconds: number): string {
@@ -492,6 +503,19 @@ export class PrescriptionService {
 
         const prescriptionId = canonicalPrescriptionId(appointmentId);
         const nowIso = this.nowIso(nowEpoch);
+        const outboxEvent: NotificationOutboxEventInput = {
+          outboxId: `obx_rx_${prescriptionId}_v1`,
+          eventType: "PRESCRIPTION_CREATED",
+          sourceEventKey: `PRESCRIPTION_CREATED:${prescriptionId}:v1`,
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: doctor.doctorId,
+          doctorUserId: caller.userId,
+          prescriptionId,
+          prescriptionVersion: 1,
+          occurredAt: nowIso,
+          nowEpoch,
+        };
 
         try {
           const created = await this.deps.prescriptions.createWithTransaction({
@@ -513,6 +537,7 @@ export class PrescriptionService {
               ipAddress: meta.ipAddress,
               requestId: meta.requestId,
             },
+            outboxEvent,
           });
 
           if (this.deps.onPrescriptionChanged) {
@@ -525,6 +550,7 @@ export class PrescriptionService {
               version: 1,
             });
           }
+          await this.emitOutboxSafely(outboxEvent.outboxId);
 
           return toClinicalView(created);
         } catch (err) {
@@ -614,6 +640,20 @@ export class PrescriptionService {
         );
 
         const nowIso = this.nowIso(nowEpoch);
+        const nextVersion = input.expectedVersion + 1;
+        const outboxEvent: NotificationOutboxEventInput = {
+          outboxId: `obx_rx_${prescriptionId}_v${nextVersion}`,
+          eventType: "PRESCRIPTION_AMENDED",
+          sourceEventKey: `PRESCRIPTION_AMENDED:${prescriptionId}:v${nextVersion}`,
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: doctor.doctorId,
+          doctorUserId: caller.userId,
+          prescriptionId,
+          prescriptionVersion: nextVersion,
+          occurredAt: nowIso,
+          nowEpoch,
+        };
 
         try {
           const amended = await this.deps.prescriptions.amendWithTransaction({
@@ -637,6 +677,7 @@ export class PrescriptionService {
               ipAddress: meta.ipAddress,
               requestId: meta.requestId,
             },
+            outboxEvent,
           });
 
           if (this.deps.onPrescriptionChanged) {
@@ -649,6 +690,7 @@ export class PrescriptionService {
               version: amended.currentVersion,
             });
           }
+          await this.emitOutboxSafely(outboxEvent.outboxId);
 
           return toClinicalView(amended);
         } catch (err) {

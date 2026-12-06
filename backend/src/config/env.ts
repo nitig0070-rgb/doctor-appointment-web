@@ -21,6 +21,10 @@ const envSchema = z.object({
   SESSION_ENCRYPTION_KEY: z.string().optional().default(""),
   APP_SECRETS_ARN: z.string().optional().default(""),
   WEBSOCKET_ENDPOINT: z.string().optional().default(""),
+  ENABLE_NOTIFICATION_EMAILS: z
+    .enum(["true", "false"])
+    .optional()
+    .default("false"),
 });
 
 export type BackendConfig = z.infer<typeof envSchema>;

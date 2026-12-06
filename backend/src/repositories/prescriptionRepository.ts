@@ -1,5 +1,9 @@
 import type { AuditRepository } from "../repositories/auditRepository.js";
 import {
+  buildNotificationOutboxPutOp,
+  type NotificationOutboxEventInput,
+} from "../repositories/notificationRepository.js";
+import {
   buildSafeUpdateExpression,
   queryWithFilterPagination,
   type DynamoDbAdapter,
@@ -79,6 +83,7 @@ export interface CreatePrescriptionTxInput {
   referencedReportIds?: string[];
   nowIso: string;
   auditContext: PrescriptionAuditContext;
+  outboxEvent?: NotificationOutboxEventInput;
 }
 
 export interface AmendPrescriptionTxInput {
@@ -97,6 +102,7 @@ export interface AmendPrescriptionTxInput {
   referencedReportIds?: string[];
   nowIso: string;
   auditContext: PrescriptionAuditContext;
+  outboxEvent?: NotificationOutboxEventInput;
 }
 
 export function canonicalPrescriptionId(appointmentId: string): string {
@@ -250,6 +256,7 @@ export class PrescriptionRepository {
         },
       },
       auditOp,
+      ...(input.outboxEvent ? [buildNotificationOutboxPutOp(input.outboxEvent)] : []),
     ];
   }
 
@@ -398,6 +405,7 @@ export class PrescriptionRepository {
         },
       },
       auditOp,
+      ...(input.outboxEvent ? [buildNotificationOutboxPutOp(input.outboxEvent)] : []),
     ];
   }
 

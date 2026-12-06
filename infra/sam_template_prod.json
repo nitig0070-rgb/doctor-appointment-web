@@ -288,6 +288,77 @@
         "AutoDeploy": true
       }
     },
+    "WebSocketConnectIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::Sub": "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebSocketHandlerFunction.Arn}/invocations"
+        }
+      }
+    },
+    "WebSocketDisconnectIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::Sub": "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebSocketHandlerFunction.Arn}/invocations"
+        }
+      }
+    },
+    "WebSocketDefaultIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::Sub": "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebSocketHandlerFunction.Arn}/invocations"
+        }
+      }
+    },
+    "WebSocketConnectRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "RouteKey": "$connect",
+        "Target": {
+          "Fn::Sub": "integrations/${WebSocketConnectIntegration}"
+        }
+      }
+    },
+    "WebSocketDisconnectRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "RouteKey": "$disconnect",
+        "Target": {
+          "Fn::Sub": "integrations/${WebSocketDisconnectIntegration}"
+        }
+      }
+    },
+    "WebSocketDefaultRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": { "Ref": "DoctorAppointmentWebSocketApi" },
+        "RouteKey": "$default",
+        "Target": {
+          "Fn::Sub": "integrations/${WebSocketDefaultIntegration}"
+        }
+      }
+    },
+    "WebSocketInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Ref": "WebSocketHandlerFunction" },
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/*"
+        }
+      }
+    },
     "CognitoPreSignUpFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
@@ -420,7 +491,8 @@
             "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" },
             "WEBSOCKET_ENDPOINT": {
               "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
-            }
+            },
+            "ENABLE_NOTIFICATION_EMAILS": "false"
           }
         },
         "Policies": [
@@ -459,9 +531,14 @@
               {
                 "Effect": "Allow",
                 "Action": ["execute-api:ManageConnections"],
-                "Resource": {
-                  "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
-                }
+                "Resource": [
+                  {
+                    "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
+                  },
+                  {
+                    "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/DELETE/@connections/*"
+                  }
+                ]
               },
               {
                 "Effect": "Allow",
@@ -497,7 +574,11 @@
           "Variables": {
             "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
             "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
-            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" }
+            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+            "WEBSOCKET_ENDPOINT": {
+              "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+            },
+            "ENABLE_NOTIFICATION_EMAILS": "false"
           }
         },
         "Policies": [
@@ -505,6 +586,22 @@
             "DynamoDBCrudPolicy": {
               "TableName": { "Ref": "DoctorAppointmentTable" }
             }
+          },
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["execute-api:ManageConnections"],
+                "Resource": [
+                  {
+                    "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
+                  },
+                  {
+                    "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/DELETE/@connections/*"
+                  }
+                ]
+              }
+            ]
           }
         ]
       }
@@ -517,7 +614,13 @@
         "Environment": {
           "Variables": {
             "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
-            "REPORTS_BUCKET_NAME": { "Ref": "MedicalReportsBucket" }
+            "REPORTS_BUCKET_NAME": { "Ref": "MedicalReportsBucket" },
+            "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
+            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+            "WEBSOCKET_ENDPOINT": {
+              "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+            },
+            "ENABLE_NOTIFICATION_EMAILS": "false"
           }
         },
         "Policies": [
@@ -537,6 +640,13 @@
                 "Effect": "Allow",
                 "Action": ["s3:DeleteObject"],
                 "Resource": { "Fn::Sub": "${MedicalReportsBucket.Arn}/staging/*" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["execute-api:ManageConnections"],
+                "Resource": {
+                  "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
+                }
               }
             ]
           }
@@ -567,7 +677,11 @@
             "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
             "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
             "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
-            "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" }
+            "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" },
+            "WEBSOCKET_ENDPOINT": {
+              "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+            },
+            "ENABLE_NOTIFICATION_EMAILS": "false"
           }
         },
         "Policies": [
@@ -587,6 +701,13 @@
                 "Effect": "Allow",
                 "Action": ["kms:Decrypt"],
                 "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["execute-api:ManageConnections"],
+                "Resource": {
+                  "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
+                }
               }
             ]
           }
@@ -601,6 +722,114 @@
             }
           }
         }
+      }
+    },
+    "NotificationRecoveryFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/notificationRecovery.handler",
+        "Timeout": 30,
+        "ReservedConcurrentExecutions": 1,
+        "Environment": {
+          "Variables": {
+            "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
+            "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
+            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+            "WEBSOCKET_ENDPOINT": {
+              "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+            },
+            "ENABLE_NOTIFICATION_EMAILS": "false"
+          }
+        },
+        "Policies": [
+          {
+            "DynamoDBCrudPolicy": {
+              "TableName": { "Ref": "DoctorAppointmentTable" }
+            }
+          },
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["execute-api:ManageConnections"],
+                "Resource": [
+                  {
+                    "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/POST/@connections/*"
+                  },
+                  {
+                    "Fn::Sub": "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DoctorAppointmentWebSocketApi}/${StageName}/DELETE/@connections/*"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "Events": {
+          "NotificationRecoverySchedule": {
+            "Type": "Schedule",
+            "Properties": {
+              "Schedule": "rate(2 minutes)",
+              "Description": "Bounded recovery sweep for transactional notification outbox items",
+              "Enabled": true
+            }
+          }
+        }
+      }
+    },
+    "NotificationRecoveryLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": { "Fn::Sub": "/aws/lambda/${NotificationRecoveryFunction}" },
+        "RetentionInDays": 30
+      }
+    },
+    "NotificationRecoveryDeadLetterMetricFilter": {
+      "Type": "AWS::Logs::MetricFilter",
+      "Properties": {
+        "LogGroupName": { "Ref": "NotificationRecoveryLogGroup" },
+        "FilterPattern": "NOTIFICATION_OUTBOX_DEAD_LETTER",
+        "MetricTransformations": [
+          {
+            "MetricName": "NotificationOutboxDeadLetterCount",
+            "MetricNamespace": "DoctorAppointment/Notifications",
+            "MetricValue": "1"
+          }
+        ]
+      }
+    },
+    "NotificationRecoveryErrorAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Alerts when NotificationRecoveryFunction raises any unhandled invocation error",
+        "Namespace": "AWS/Lambda",
+        "MetricName": "Errors",
+        "Dimensions": [
+          {
+            "Name": "FunctionName",
+            "Value": { "Ref": "NotificationRecoveryFunction" }
+          }
+        ],
+        "Statistic": "Sum",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching"
+      }
+    },
+    "NotificationRecoveryDeadLetterAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Alerts when transactional notification outbox events reach DEAD_LETTER",
+        "Namespace": "DoctorAppointment/Notifications",
+        "MetricName": "NotificationOutboxDeadLetterCount",
+        "Statistic": "Sum",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching"
       }
     },
     "PaymentRecoveryLogGroup": {

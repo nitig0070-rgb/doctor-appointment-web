@@ -18,6 +18,7 @@ import type {
 } from "../repositories/appointmentRepository.js";
 import type { AuditRepository } from "../repositories/auditRepository.js";
 import type { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import type { NotificationOutboxEventInput } from "../repositories/notificationRepository.js";
 import {
   padEpochSeconds,
   type PaymentAttemptRecord,
@@ -338,6 +339,7 @@ export class PaymentService {
       rateLimiter?: RateLimiter;
       nowSeconds?: () => number;
       onPaymentChanged?: (event: PaymentChangedEvent) => Promise<void>;
+      onNotificationOutboxCreated?: (outboxId: string) => Promise<void>;
     }
   ) {}
 
@@ -349,10 +351,23 @@ export class PaymentService {
     return new Date(epoch * 1000).toISOString();
   }
 
-  private async emitChanged(event: PaymentChangedEvent): Promise<void> {
+  private async emitOutboxSafely(outboxId?: string): Promise<void> {
+    if (!outboxId || !this.deps.onNotificationOutboxCreated) return;
+    try {
+      await this.deps.onNotificationOutboxCreated(outboxId);
+    } catch {
+      // Outbox event is durably persisted; recovery worker will dispatch it
+    }
+  }
+
+  private async emitChanged(
+    event: PaymentChangedEvent,
+    outboxId?: string
+  ): Promise<void> {
     if (this.deps.onPaymentChanged) {
       await this.deps.onPaymentChanged(event);
     }
+    await this.emitOutboxSafely(outboxId);
   }
 
   private async getSecrets(): Promise<AppSecrets> {
@@ -528,6 +543,18 @@ export class PaymentService {
             if (existingRemote.length > 0) {
               const recoveredDto = existingRemote[0]!;
               assertValidRazorpayOrderDto(recoveredDto, order.amountPaise, order.receipt);
+              const recOutbox: NotificationOutboxEventInput = {
+                outboxId: `obx_pay_ord_${appointmentId}_g${order.orderGeneration}`,
+                eventType: "PAYMENT_ORDER_CREATED",
+                sourceEventKey: `PAYMENT_ORDER_CREATED:${appointmentId}:g${order.orderGeneration}`,
+                appointmentId,
+                patientId: appointment.patientId,
+                doctorId: appointment.doctorId,
+                appointmentStatus: appointment.status,
+                paymentStatus: "ORDER_CREATED",
+                occurredAt: nowIso,
+                nowEpoch,
+              };
               const activated = await this.deps.payments.activateOrderTransaction({
                 appointment,
                 order,
@@ -549,16 +576,20 @@ export class PaymentService {
                   requestId: meta.requestId,
                   now: new Date(nowIso),
                 },
+                outboxEvent: recOutbox,
               });
 
-              await this.emitChanged({
-                action: "PAYMENT_ORDER_CREATED",
-                appointmentId,
-                patientId: appointment.patientId,
-                doctorId: appointment.doctorId,
-                appointmentStatus: appointment.status,
-                paymentStatus: "ORDER_CREATED",
-              });
+              await this.emitChanged(
+                {
+                  action: "PAYMENT_ORDER_CREATED",
+                  appointmentId,
+                  patientId: appointment.patientId,
+                  doctorId: appointment.doctorId,
+                  appointmentStatus: appointment.status,
+                  paymentStatus: "ORDER_CREATED",
+                },
+                recOutbox.outboxId
+              );
 
               return {
                 paymentOrder: toOrderView(activated),
@@ -638,6 +669,19 @@ export class PaymentService {
 
         assertValidRazorpayOrderDto(rzpOrder, order.amountPaise, order.receipt);
 
+        const freshOutbox: NotificationOutboxEventInput = {
+          outboxId: `obx_pay_ord_${appointmentId}_g${order.orderGeneration}`,
+          eventType: "PAYMENT_ORDER_CREATED",
+          sourceEventKey: `PAYMENT_ORDER_CREATED:${appointmentId}:g${order.orderGeneration}`,
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: "ORDER_CREATED",
+          occurredAt: nowIso,
+          nowEpoch,
+        };
+
         const activated = await this.deps.payments.activateOrderTransaction({
           appointment,
           order,
@@ -660,16 +704,20 @@ export class PaymentService {
             requestId: meta.requestId,
             now: new Date(nowIso),
           },
+          outboxEvent: freshOutbox,
         });
 
-        await this.emitChanged({
-          action: "PAYMENT_ORDER_CREATED",
-          appointmentId,
-          patientId: appointment.patientId,
-          doctorId: appointment.doctorId,
-          appointmentStatus: appointment.status,
-          paymentStatus: "ORDER_CREATED",
-        });
+        await this.emitChanged(
+          {
+            action: "PAYMENT_ORDER_CREATED",
+            appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "ORDER_CREATED",
+          },
+          freshOutbox.outboxId
+        );
 
         return {
           paymentOrder: toOrderView(activated),
@@ -922,6 +970,18 @@ export class PaymentService {
     if (rzpPayment.status === "failed") {
       if (order.appointmentPaymentStatus === "ORDER_CREATED") {
         const attemptId = `att-${randomUUID()}`;
+        const failOutbox: NotificationOutboxEventInput = {
+          outboxId: `obx_pay_fail_${attemptId}`,
+          eventType: "PAYMENT_FAILED",
+          sourceEventKey: `PAYMENT_FAILED:${attemptId}`,
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: "FAILED",
+          occurredAt: nowIso,
+          nowEpoch,
+        };
         await this.deps.payments.recordFailureTransaction({
           appointment,
           order,
@@ -965,7 +1025,9 @@ export class PaymentService {
             requestId: meta.requestId,
             now: new Date(nowIso),
           },
+          outboxEvent: failOutbox,
         });
+        await this.emitOutboxSafely(failOutbox.outboxId);
       }
       throw new AppError(409, "CONFLICT", "Payment failed at Razorpay gateway");
     }
@@ -979,6 +1041,18 @@ export class PaymentService {
     }
 
     const attemptId = `att-${randomUUID()}`;
+    const capOutbox: NotificationOutboxEventInput = {
+      outboxId: `obx_pay_cap_${rzpPayment.id}`,
+      eventType: "PAYMENT_CAPTURED",
+      sourceEventKey: `PAYMENT_CAPTURED:${rzpPayment.id}`,
+      appointmentId,
+      patientId: appointment.patientId,
+      doctorId: appointment.doctorId,
+      appointmentStatus: appointment.status,
+      paymentStatus: "PAID",
+      occurredAt: nowIso,
+      nowEpoch,
+    };
     const attempt: PaymentAttemptRecord = {
       PK: `APPT#${appointmentId}`,
       SK: `PAYMENT#${nowIso}#${attemptId}`,
@@ -1035,16 +1109,20 @@ export class PaymentService {
           requestId: meta.requestId,
           now: new Date(nowIso),
         },
+        outboxEvent: capOutbox,
       });
 
-      await this.emitChanged({
-        action: "PAYMENT_CAPTURED",
-        appointmentId,
-        patientId: appointment.patientId,
-        doctorId: appointment.doctorId,
-        appointmentStatus: appointment.status,
-        paymentStatus: "PAID",
-      });
+      await this.emitChanged(
+        {
+          action: "PAYMENT_CAPTURED",
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: "PAID",
+        },
+        capOutbox.outboxId
+      );
 
       return {
         paymentOrder: toOrderView(updatedOrder),
@@ -1146,6 +1224,18 @@ export class PaymentService {
         }
 
         const attemptId = `att-${randomUUID()}`;
+        const clientFailOutbox: NotificationOutboxEventInput = {
+          outboxId: `obx_pay_fail_${attemptId}`,
+          eventType: "PAYMENT_FAILED",
+          sourceEventKey: `PAYMENT_FAILED:${attemptId}`,
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: "FAILED",
+          occurredAt: nowIso,
+          nowEpoch,
+        };
         const attempt: PaymentAttemptRecord = {
           PK: `APPT#${appointmentId}`,
           SK: `PAYMENT#${nowIso}#${attemptId}`,
@@ -1195,16 +1285,20 @@ export class PaymentService {
             requestId: meta.requestId,
             now: new Date(nowIso),
           },
+          outboxEvent: clientFailOutbox,
         });
 
-        await this.emitChanged({
-          action: "PAYMENT_FAILED",
-          appointmentId,
-          patientId: appointment.patientId,
-          doctorId: appointment.doctorId,
-          appointmentStatus: appointment.status,
-          paymentStatus: "FAILED",
-        });
+        await this.emitChanged(
+          {
+            action: "PAYMENT_FAILED",
+            appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "FAILED",
+          },
+          clientFailOutbox.outboxId
+        );
 
         return {
           attempt: toAttemptView(attempt),
@@ -1304,6 +1398,19 @@ export class PaymentService {
         };
         const leaseExpiresAt = nowEpoch + REFUND_LEASE_SECONDS;
 
+        const rfInitOutbox: NotificationOutboxEventInput = {
+          outboxId: `obx_rf_init_${refundId}`,
+          eventType: "PAYMENT_REFUND_INITIATED",
+          sourceEventKey: `PAYMENT_REFUND_INITIATED:${refundId}`,
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: "REFUND_PENDING",
+          occurredAt: nowIso,
+          nowEpoch,
+        };
+
         const reserved = await this.deps.payments.reserveRefundTransaction({
           appointment,
           order,
@@ -1361,16 +1468,20 @@ export class PaymentService {
             requestId: meta.requestId,
             now: new Date(nowIso),
           },
+          outboxEvent: rfInitOutbox,
         });
 
-        await this.emitChanged({
-          action: "PAYMENT_REFUND_INITIATED",
-          appointmentId,
-          patientId: appointment.patientId,
-          doctorId: appointment.doctorId,
-          appointmentStatus: appointment.status,
-          paymentStatus: "REFUND_PENDING",
-        });
+        await this.emitChanged(
+          {
+            action: "PAYMENT_REFUND_INITIATED",
+            appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "REFUND_PENDING",
+          },
+          rfInitOutbox.outboxId
+        );
 
         // Phase 2: Invoke Razorpay with X-Refund-Idempotency matching durable local refund
         try {
@@ -1395,6 +1506,31 @@ export class PaymentService {
           }
 
           if (rzpRefund.status === "processed") {
+            const rfNextPending = Math.max(
+              0,
+              reserved.order.pendingRefundAmountPaise - reserved.refund.amountPaise
+            );
+            const rfNextRefunded =
+              reserved.order.refundedAmountPaise + reserved.refund.amountPaise;
+            const rfDonePaymentStatus: PaymentStatus =
+              rfNextPending > 0
+                ? "REFUND_PENDING"
+                : rfNextRefunded >= reserved.order.capturedAmountPaise
+                ? "REFUNDED"
+                : "PARTIALLY_REFUNDED";
+            const rfDoneOutbox: NotificationOutboxEventInput = {
+              outboxId: `obx_rf_done_${refundId}`,
+              eventType: "PAYMENT_REFUND_COMPLETED",
+              sourceEventKey: `PAYMENT_REFUND_COMPLETED:${refundId}`,
+              appointmentId,
+              patientId: appointment.patientId,
+              doctorId: appointment.doctorId,
+              appointmentStatus: appointment.status,
+              paymentStatus: rfDonePaymentStatus,
+              occurredAt: nowIso,
+              nowEpoch,
+            };
+
             const finalized = await this.deps.payments.finalizeRefundSuccessTransaction({
               appointment: (await this.deps.appointments.getById(appointmentId))!,
               order: reserved.order,
@@ -1418,16 +1554,20 @@ export class PaymentService {
                 requestId: meta.requestId,
                 now: new Date(nowIso),
               },
+              outboxEvent: rfDoneOutbox,
             });
 
-            await this.emitChanged({
-              action: "PAYMENT_REFUND_COMPLETED",
-              appointmentId,
-              patientId: appointment.patientId,
-              doctorId: appointment.doctorId,
-              appointmentStatus: appointment.status,
-              paymentStatus: finalized.order.appointmentPaymentStatus,
-            });
+            await this.emitChanged(
+              {
+                action: "PAYMENT_REFUND_COMPLETED",
+                appointmentId,
+                patientId: appointment.patientId,
+                doctorId: appointment.doctorId,
+                appointmentStatus: appointment.status,
+                paymentStatus: finalized.order.appointmentPaymentStatus,
+              },
+              rfDoneOutbox.outboxId
+            );
 
             return {
               refund: toRefundView(finalized.refund),
@@ -1454,6 +1594,29 @@ export class PaymentService {
           }
 
           // status === "failed"
+          const rfFailPending = Math.max(
+            0,
+            reserved.order.pendingRefundAmountPaise - reserved.refund.amountPaise
+          );
+          const rfFailStatus: PaymentStatus =
+            rfFailPending > 0
+              ? "REFUND_PENDING"
+              : reserved.order.refundedAmountPaise > 0
+              ? "PARTIALLY_REFUNDED"
+              : "PAID";
+          const rfFailOutbox: NotificationOutboxEventInput = {
+            outboxId: `obx_rf_fail_${refundId}`,
+            eventType: "PAYMENT_REFUND_FAILED",
+            sourceEventKey: `PAYMENT_REFUND_FAILED:${refundId}`,
+            appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: rfFailStatus,
+            occurredAt: nowIso,
+            nowEpoch,
+          };
+
           const released = await this.deps.payments.releaseFailedRefundTransaction({
             appointment: (await this.deps.appointments.getById(appointmentId))!,
             order: reserved.order,
@@ -1473,21 +1636,47 @@ export class PaymentService {
               requestId: meta.requestId,
               now: new Date(nowIso),
             },
+            outboxEvent: rfFailOutbox,
           });
 
-          await this.emitChanged({
-            action: "PAYMENT_REFUND_FAILED",
-            appointmentId,
-            patientId: appointment.patientId,
-            doctorId: appointment.doctorId,
-            appointmentStatus: appointment.status,
-            paymentStatus: released.order.appointmentPaymentStatus,
-          });
+          await this.emitChanged(
+            {
+              action: "PAYMENT_REFUND_FAILED",
+              appointmentId,
+              patientId: appointment.patientId,
+              doctorId: appointment.doctorId,
+              appointmentStatus: appointment.status,
+              paymentStatus: released.order.appointmentPaymentStatus,
+            },
+            rfFailOutbox.outboxId
+          );
 
           throw new AppError(409, "CONFLICT", "Razorpay rejected refund request");
         } catch (err) {
           if (err instanceof RazorpayUpstreamError) {
             if (!err.timedOut && !err.retryable && err.httpStatus >= 400 && err.httpStatus < 500) {
+              const rf4xxPending = Math.max(
+                0,
+                reserved.order.pendingRefundAmountPaise - reserved.refund.amountPaise
+              );
+              const rf4xxStatus: PaymentStatus =
+                rf4xxPending > 0
+                  ? "REFUND_PENDING"
+                  : reserved.order.refundedAmountPaise > 0
+                  ? "PARTIALLY_REFUNDED"
+                  : "PAID";
+              const rf4xxOutbox: NotificationOutboxEventInput = {
+                outboxId: `obx_rf_fail_${refundId}`,
+                eventType: "PAYMENT_REFUND_FAILED",
+                sourceEventKey: `PAYMENT_REFUND_FAILED:${refundId}`,
+                appointmentId,
+                patientId: appointment.patientId,
+                doctorId: appointment.doctorId,
+                appointmentStatus: appointment.status,
+                paymentStatus: rf4xxStatus,
+                occurredAt: nowIso,
+                nowEpoch,
+              };
               const released = await this.deps.payments.releaseFailedRefundTransaction({
                 appointment: (await this.deps.appointments.getById(appointmentId))!,
                 order: reserved.order,
@@ -1506,15 +1695,19 @@ export class PaymentService {
                   requestId: meta.requestId,
                   now: new Date(nowIso),
                 },
+                outboxEvent: rf4xxOutbox,
               });
-              await this.emitChanged({
-                action: "PAYMENT_REFUND_FAILED",
-                appointmentId,
-                patientId: appointment.patientId,
-                doctorId: appointment.doctorId,
-                appointmentStatus: appointment.status,
-                paymentStatus: released.order.appointmentPaymentStatus,
-              });
+              await this.emitChanged(
+                {
+                  action: "PAYMENT_REFUND_FAILED",
+                  appointmentId,
+                  patientId: appointment.patientId,
+                  doctorId: appointment.doctorId,
+                  appointmentStatus: appointment.status,
+                  paymentStatus: released.order.appointmentPaymentStatus,
+                },
+                rf4xxOutbox.outboxId
+              );
               throw new AppError(409, "CONFLICT", err.message);
             }
 
@@ -1659,6 +1852,29 @@ export class PaymentService {
     }
 
     if (matched?.status === "processed") {
+      const recDonePending = Math.max(
+        0,
+        order.pendingRefundAmountPaise - refund.amountPaise
+      );
+      const recDoneRefunded = order.refundedAmountPaise + refund.amountPaise;
+      const recDoneStatus: PaymentStatus =
+        recDonePending > 0
+          ? "REFUND_PENDING"
+          : recDoneRefunded >= order.capturedAmountPaise
+          ? "REFUNDED"
+          : "PARTIALLY_REFUNDED";
+      const recDoneOutbox: NotificationOutboxEventInput = {
+        outboxId: `obx_rf_done_${refund.refundId}`,
+        eventType: "PAYMENT_REFUND_COMPLETED",
+        sourceEventKey: `PAYMENT_REFUND_COMPLETED:${refund.refundId}`,
+        appointmentId,
+        patientId: appointment.patientId,
+        doctorId: appointment.doctorId,
+        appointmentStatus: appointment.status,
+        paymentStatus: recDoneStatus,
+        occurredAt: nowIso,
+        nowEpoch,
+      };
       const finalized = await this.deps.payments.finalizeRefundSuccessTransaction({
         appointment,
         order,
@@ -1683,19 +1899,45 @@ export class PaymentService {
           requestId: actor.requestId,
           now: new Date(nowIso),
         },
+        outboxEvent: recDoneOutbox,
       });
-      await this.emitChanged({
-        action: "PAYMENT_REFUND_COMPLETED",
-        appointmentId,
-        patientId: appointment.patientId,
-        doctorId: appointment.doctorId,
-        appointmentStatus: appointment.status,
-        paymentStatus: finalized.order.appointmentPaymentStatus,
-      });
+      await this.emitChanged(
+        {
+          action: "PAYMENT_REFUND_COMPLETED",
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: finalized.order.appointmentPaymentStatus,
+        },
+        recDoneOutbox.outboxId
+      );
       return { outcome: "FINALIZED", ...finalized };
     }
 
     if (matched?.status === "failed") {
+      const recFailPending = Math.max(
+        0,
+        order.pendingRefundAmountPaise - refund.amountPaise
+      );
+      const recFailStatus: PaymentStatus =
+        recFailPending > 0
+          ? "REFUND_PENDING"
+          : order.refundedAmountPaise > 0
+          ? "PARTIALLY_REFUNDED"
+          : "PAID";
+      const recFailOutbox: NotificationOutboxEventInput = {
+        outboxId: `obx_rf_fail_${refund.refundId}`,
+        eventType: "PAYMENT_REFUND_FAILED",
+        sourceEventKey: `PAYMENT_REFUND_FAILED:${refund.refundId}`,
+        appointmentId,
+        patientId: appointment.patientId,
+        doctorId: appointment.doctorId,
+        appointmentStatus: appointment.status,
+        paymentStatus: recFailStatus,
+        occurredAt: nowIso,
+        nowEpoch,
+      };
       const released = await this.deps.payments.releaseFailedRefundTransaction({
         appointment,
         order,
@@ -1719,15 +1961,19 @@ export class PaymentService {
           requestId: actor.requestId,
           now: new Date(nowIso),
         },
+        outboxEvent: recFailOutbox,
       });
-      await this.emitChanged({
-        action: "PAYMENT_REFUND_FAILED",
-        appointmentId,
-        patientId: appointment.patientId,
-        doctorId: appointment.doctorId,
-        appointmentStatus: appointment.status,
-        paymentStatus: released.order.appointmentPaymentStatus,
-      });
+      await this.emitChanged(
+        {
+          action: "PAYMENT_REFUND_FAILED",
+          appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: released.order.appointmentPaymentStatus,
+        },
+        recFailOutbox.outboxId
+      );
       return { outcome: "FAILED", ...released };
     }
 
@@ -2029,6 +2275,18 @@ export class PaymentService {
             return { status: "NOOP_MONOTONIC" };
           }
           const attemptId = `att-${randomUUID()}`;
+          const whFailOutbox: NotificationOutboxEventInput = {
+            outboxId: `obx_pay_fail_${attemptId}`,
+            eventType: "PAYMENT_FAILED",
+            sourceEventKey: `PAYMENT_FAILED:${attemptId}`,
+            appointmentId: order.appointmentId,
+            patientId: order.patientId,
+            doctorId: order.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "FAILED",
+            occurredAt: nowIso,
+            nowEpoch,
+          };
           const attempt: PaymentAttemptRecord = {
             PK: `APPT#${order.appointmentId}`,
             SK: `PAYMENT#${nowIso}#${attemptId}`,
@@ -2079,6 +2337,7 @@ export class PaymentService {
                 attempt,
                 nowIso,
                 auditInput,
+                outboxEvent: whFailOutbox,
               })
             );
           } else {
@@ -2089,17 +2348,21 @@ export class PaymentService {
               nowIso,
               auditInput,
               webhookInboxItem: { ...inbox, inboxStatus: "PROCESSED", ttl },
+              outboxEvent: whFailOutbox,
             });
           }
 
-          await this.emitChanged({
-            action: "PAYMENT_FAILED",
-            appointmentId: order.appointmentId,
-            patientId: appointment.patientId,
-            doctorId: appointment.doctorId,
-            appointmentStatus: appointment.status,
-            paymentStatus: "FAILED",
-          });
+          await this.emitChanged(
+            {
+              action: "PAYMENT_FAILED",
+              appointmentId: order.appointmentId,
+              patientId: appointment.patientId,
+              doctorId: appointment.doctorId,
+              appointmentStatus: appointment.status,
+              paymentStatus: "FAILED",
+            },
+            whFailOutbox.outboxId
+          );
           return { status: "PROCESSED" };
         }
 
@@ -2112,6 +2375,18 @@ export class PaymentService {
             return { status: "NOOP_MONOTONIC" };
           }
           const attemptId = `att-${randomUUID()}`;
+          const whAuthOutbox: NotificationOutboxEventInput = {
+            outboxId: `obx_pay_auth_${inbox.razorpayPaymentId}`,
+            eventType: "PAYMENT_AUTHORIZED",
+            sourceEventKey: `PAYMENT_AUTHORIZED:${inbox.razorpayPaymentId}`,
+            appointmentId: order.appointmentId,
+            patientId: order.patientId,
+            doctorId: order.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "AUTHORIZED",
+            occurredAt: nowIso,
+            nowEpoch,
+          };
           const attempt: PaymentAttemptRecord = {
             PK: `APPT#${order.appointmentId}`,
             SK: `PAYMENT#${nowIso}#${attemptId}`,
@@ -2154,6 +2429,7 @@ export class PaymentService {
                 attempt,
                 nowIso,
                 auditInput,
+                outboxEvent: whAuthOutbox,
               })
             );
           } else {
@@ -2164,16 +2440,20 @@ export class PaymentService {
               nowIso,
               auditInput,
               webhookInboxItem: { ...inbox, inboxStatus: "PROCESSED", ttl },
+              outboxEvent: whAuthOutbox,
             });
           }
-          await this.emitChanged({
-            action: "PAYMENT_AUTHORIZED",
-            appointmentId: order.appointmentId,
-            patientId: appointment.patientId,
-            doctorId: appointment.doctorId,
-            appointmentStatus: appointment.status,
-            paymentStatus: "AUTHORIZED",
-          });
+          await this.emitChanged(
+            {
+              action: "PAYMENT_AUTHORIZED",
+              appointmentId: order.appointmentId,
+              patientId: appointment.patientId,
+              doctorId: appointment.doctorId,
+              appointmentStatus: appointment.status,
+              paymentStatus: "AUTHORIZED",
+            },
+            whAuthOutbox.outboxId
+          );
           return { status: "PROCESSED" };
         }
 
@@ -2186,6 +2466,18 @@ export class PaymentService {
         if (order.capturedAmountPaise > 0 && order.capturedRazorpayPaymentId) {
           // Secondary duplicate capture on already-PAID order: preserve record + alert Admin, do not double credit
           const dupAttemptId = `att-${randomUUID()}`;
+          const dupOutbox: NotificationOutboxEventInput = {
+            outboxId: `obx_pay_dup_${inbox.razorpayPaymentId}`,
+            eventType: "PAYMENT_DUPLICATE_CAPTURE_DETECTED",
+            sourceEventKey: `PAYMENT_DUPLICATE_CAPTURE:${inbox.razorpayPaymentId}`,
+            appointmentId: order.appointmentId,
+            patientId: order.patientId,
+            doctorId: order.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "PAID",
+            occurredAt: nowIso,
+            nowEpoch,
+          };
           await this.deps.payments.recordDuplicateCaptureAnomaly({
             attempt: {
               PK: `APPT#${order.appointmentId}`,
@@ -2235,13 +2527,30 @@ export class PaymentService {
               now: new Date(nowIso),
             },
             webhookInboxItem: { ...inbox, inboxStatus: "PROCESSED", ttl },
+            outboxEvent: dupOutbox,
           });
+          await this.emitOutboxSafely(dupOutbox.outboxId);
           return { status: "PROCESSED" };
         }
 
         const isInactiveAppt =
           appointment.status === "REJECTED" || appointment.status === "CANCELLED";
         const capAttemptId = `att-${randomUUID()}`;
+        const whCapOutbox: NotificationOutboxEventInput = {
+          outboxId: `obx_pay_cap_${inbox.razorpayPaymentId}`,
+          eventType: isInactiveAppt
+            ? "PAYMENT_CAPTURED_ON_INACTIVE_APPOINTMENT"
+            : "PAYMENT_CAPTURED",
+          sourceEventKey: `PAYMENT_CAPTURED:${inbox.razorpayPaymentId}`,
+          appointmentId: order.appointmentId,
+          patientId: order.patientId,
+          doctorId: order.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: "PAID",
+          ...(isInactiveAppt ? { refundRecommended: true } : {}),
+          occurredAt: nowIso,
+          nowEpoch,
+        };
         const attempt: PaymentAttemptRecord = {
           PK: `APPT#${order.appointmentId}`,
           SK: `PAYMENT#${nowIso}#${capAttemptId}`,
@@ -2306,6 +2615,7 @@ export class PaymentService {
               lateCaptureOnInactiveAppointment: isInactiveAppt,
               nowIso,
               auditInput,
+              outboxEvent: whCapOutbox,
             })
           );
         } else {
@@ -2318,20 +2628,24 @@ export class PaymentService {
             nowIso,
             auditInput,
             webhookInboxItem: { ...inbox, inboxStatus: "PROCESSED", ttl },
+            outboxEvent: whCapOutbox,
           });
         }
 
-        await this.emitChanged({
-          action: isInactiveAppt
-            ? "PAYMENT_CAPTURED_ON_INACTIVE_APPOINTMENT"
-            : "PAYMENT_CAPTURED",
-          appointmentId: order.appointmentId,
-          patientId: appointment.patientId,
-          doctorId: appointment.doctorId,
-          appointmentStatus: appointment.status,
-          paymentStatus: "PAID",
-          ...(isInactiveAppt ? { refundRecommended: true } : {}),
-        });
+        await this.emitChanged(
+          {
+            action: isInactiveAppt
+              ? "PAYMENT_CAPTURED_ON_INACTIVE_APPOINTMENT"
+              : "PAYMENT_CAPTURED",
+            appointmentId: order.appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: "PAID",
+            ...(isInactiveAppt ? { refundRecommended: true } : {}),
+          },
+          whCapOutbox.outboxId
+        );
         return { status: "PROCESSED" };
       }
 
@@ -2385,6 +2699,29 @@ export class PaymentService {
         }
 
         if (inbox.eventType === "refund.processed") {
+          const whRfDonePending = Math.max(
+            0,
+            order.pendingRefundAmountPaise - refund.amountPaise
+          );
+          const whRfDoneRefunded = order.refundedAmountPaise + refund.amountPaise;
+          const whRfDoneStatus: PaymentStatus =
+            whRfDonePending > 0
+              ? "REFUND_PENDING"
+              : whRfDoneRefunded >= order.capturedAmountPaise
+              ? "REFUNDED"
+              : "PARTIALLY_REFUNDED";
+          const whRfDoneOutbox: NotificationOutboxEventInput = {
+            outboxId: `obx_rf_done_${refund.refundId}`,
+            eventType: "PAYMENT_REFUND_COMPLETED",
+            sourceEventKey: `PAYMENT_REFUND_COMPLETED:${refund.refundId}`,
+            appointmentId: refund.appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: whRfDoneStatus,
+            occurredAt: nowIso,
+            nowEpoch,
+          };
           const auditInput = {
             actorId: "SYSTEM",
             actorRole: "SYSTEM" as const,
@@ -2412,6 +2749,7 @@ export class PaymentService {
                 taskLeaseExpiresAt: refund.leaseExpiresAt,
                 nowIso,
                 auditInput,
+                outboxEvent: whRfDoneOutbox,
               })
             );
           } else {
@@ -2424,22 +2762,48 @@ export class PaymentService {
               nowIso,
               auditInput,
               webhookInboxItem: { ...inbox, inboxStatus: "PROCESSED", ttl },
+              outboxEvent: whRfDoneOutbox,
             });
           }
           const latestOrder = (await this.deps.payments.getPaymentOrder(
             refund.appointmentId
           ))!;
-          await this.emitChanged({
-            action: "PAYMENT_REFUND_COMPLETED",
-            appointmentId: refund.appointmentId,
-            patientId: appointment.patientId,
-            doctorId: appointment.doctorId,
-            appointmentStatus: appointment.status,
-            paymentStatus: latestOrder.appointmentPaymentStatus,
-          });
+          await this.emitChanged(
+            {
+              action: "PAYMENT_REFUND_COMPLETED",
+              appointmentId: refund.appointmentId,
+              patientId: appointment.patientId,
+              doctorId: appointment.doctorId,
+              appointmentStatus: appointment.status,
+              paymentStatus: latestOrder.appointmentPaymentStatus,
+            },
+            whRfDoneOutbox.outboxId
+          );
           return { status: "PROCESSED" };
         }
 
+        const whRfFailPending = Math.max(
+          0,
+          order.pendingRefundAmountPaise - refund.amountPaise
+        );
+        const whRfFailStatus: PaymentStatus =
+          whRfFailPending > 0
+            ? "REFUND_PENDING"
+            : order.refundedAmountPaise > 0
+            ? "PARTIALLY_REFUNDED"
+            : "PAID";
+        const whRfFailOutbox: NotificationOutboxEventInput = {
+          outboxId: `obx_rf_fail_${refund.refundId}`,
+          eventType: "PAYMENT_REFUND_FAILED",
+          sourceEventKey: `PAYMENT_REFUND_FAILED:${refund.refundId}`,
+          appointmentId: refund.appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          appointmentStatus: appointment.status,
+          paymentStatus: whRfFailStatus,
+          occurredAt: nowIso,
+          nowEpoch,
+        };
         const auditInput = {
           actorId: "SYSTEM",
           actorRole: "SYSTEM" as const,
@@ -2467,6 +2831,7 @@ export class PaymentService {
               razorpayRefundId: inbox.razorpayRefundId,
               nowIso,
               auditInput,
+              outboxEvent: whRfFailOutbox,
             })
           );
         } else {
@@ -2480,19 +2845,23 @@ export class PaymentService {
             nowIso,
             auditInput,
             webhookInboxItem: { ...inbox, inboxStatus: "PROCESSED", ttl },
+            outboxEvent: whRfFailOutbox,
           });
         }
         const latestOrder = (await this.deps.payments.getPaymentOrder(
           refund.appointmentId
         ))!;
-        await this.emitChanged({
-          action: "PAYMENT_REFUND_FAILED",
-          appointmentId: refund.appointmentId,
-          patientId: appointment.patientId,
-          doctorId: appointment.doctorId,
-          appointmentStatus: appointment.status,
-          paymentStatus: latestOrder.appointmentPaymentStatus,
-        });
+        await this.emitChanged(
+          {
+            action: "PAYMENT_REFUND_FAILED",
+            appointmentId: refund.appointmentId,
+            patientId: appointment.patientId,
+            doctorId: appointment.doctorId,
+            appointmentStatus: appointment.status,
+            paymentStatus: latestOrder.appointmentPaymentStatus,
+          },
+          whRfFailOutbox.outboxId
+        );
         return { status: "PROCESSED" };
       }
 

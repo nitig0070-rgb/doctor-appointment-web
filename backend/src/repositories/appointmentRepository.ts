@@ -6,6 +6,10 @@ import {
 } from "./dynamoAdapter.js";
 import type { DoctorRepository } from "./doctorRepository.js";
 import {
+  buildNotificationOutboxPutOp,
+  type NotificationOutboxEventInput,
+} from "./notificationRepository.js";
+import {
   AppError,
   type AppointmentStatus,
   type PaymentStatus,
@@ -133,11 +137,12 @@ export class AppointmentRepository {
     appointment: AppointmentRecord;
     expectedSlotVersion: number;
     expectedScheduleVersion: number | null;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const { appointment } = params;
     const { doctorIndex, statusIndex } = this.buildIndexRecords(appointment);
 
-    return [
+    const ops: TransactOperation[] = [
       this.doctors.buildScheduleLockOp({
         doctorId: appointment.doctorId,
         date: appointment.date,
@@ -187,12 +192,17 @@ export class AppointmentRepository {
         },
       },
     ];
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
+    return ops;
   }
 
   async bookAppointmentTransaction(params: {
     appointment: AppointmentRecord;
     expectedSlotVersion: number;
     expectedScheduleVersion: number | null;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<void> {
     const ops = this.buildBookTransactionOps(params);
     await this.db.transactWrite(ops);
@@ -207,6 +217,7 @@ export class AppointmentRepository {
       expectedSlotVersion: number;
       expectedScheduleVersion: number | null;
     };
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     if (params.current.status === params.nextStatus) {
       throw new AppError(409, "CONFLICT", "Appointment is already in target status");
@@ -320,6 +331,10 @@ export class AppointmentRepository {
       }
     );
 
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
+
     return ops;
   }
 
@@ -332,6 +347,7 @@ export class AppointmentRepository {
       expectedSlotVersion: number;
       expectedScheduleVersion: number | null;
     };
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<AppointmentRecord> {
     const ops = this.buildTransitionTransactionOps(params);
     await this.db.transactWrite(ops);

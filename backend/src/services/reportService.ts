@@ -6,6 +6,7 @@ import type { S3ObjectMetadata, StorageProvider } from "../providers/s3StoragePr
 import { S3PreconditionError } from "../providers/s3StorageProvider.js";
 import type { AppointmentRecord, AppointmentRepository } from "../repositories/appointmentRepository.js";
 import type { AuditRepository } from "../repositories/auditRepository.js";
+import type { NotificationOutboxEventInput } from "../repositories/notificationRepository.js";
 import type {
   ReportCleanupTaskRecord,
   ReportRecord,
@@ -116,9 +117,19 @@ export class ReportService {
       audits: AuditRepository;
       rateLimiter?: RateLimiter;
       nowSeconds?: () => number;
+      onNotificationOutboxCreated?: (outboxId: string) => Promise<void>;
     }
   ) {
     this.nowSeconds = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  }
+
+  private async emitOutboxSafely(outboxId: string): Promise<void> {
+    if (!this.deps.onNotificationOutboxCreated) return;
+    try {
+      await this.deps.onNotificationOutboxCreated(outboxId);
+    } catch {
+      // Outbox event is durably persisted; recovery worker handles retry
+    }
   }
 
   private nowIso(epochSeconds: number): string {
@@ -334,6 +345,17 @@ export class ReportService {
     meta?: { ipAddress?: string; requestId?: string };
   }): Promise<{ report: SanitizedReportView; idempotent: boolean }> {
     const nowIso = this.nowIso(params.nowEpoch);
+    const outboxEvent: NotificationOutboxEventInput = {
+      outboxId: `obx_rpt_conf_${params.report.reportId}`,
+      eventType: "REPORT_CONFIRMED",
+      sourceEventKey: `REPORT_CONFIRMED:${params.report.reportId}`,
+      appointmentId: params.report.appointmentId,
+      patientId: params.report.patientId,
+      doctorId: params.report.doctorId,
+      reportId: params.report.reportId,
+      occurredAt: nowIso,
+      nowEpoch: params.nowEpoch,
+    };
 
     let finalized: { report: ReportRecord; orphanTaskAttempt: number };
     try {
@@ -347,6 +369,7 @@ export class ReportService {
         actualSizeBytes: params.actualSizeBytes,
         nowEpoch: params.nowEpoch,
         nowIso,
+        outboxEvent,
       });
     } catch (err) {
       if (isConditionalConflict(err)) {
@@ -387,6 +410,8 @@ export class ReportService {
       ipAddress: params.meta?.ipAddress ?? "unknown",
       requestId: params.meta?.requestId ?? "internal",
     });
+
+    await this.emitOutboxSafely(outboxEvent.outboxId);
 
     try {
       await this.deps.storage.deleteObject(params.report.stagingKey);

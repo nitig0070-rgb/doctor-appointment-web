@@ -5,7 +5,12 @@ import {
   queryWithFilterPagination,
   type DynamoDbAdapter,
   type DynamoItem,
+  type TransactOperation,
 } from "../repositories/dynamoAdapter.js";
+import {
+  buildNotificationOutboxPutOp,
+  type NotificationOutboxEventInput,
+} from "../repositories/notificationRepository.js";
 import type { AllowedReportMimeType } from "../security/sanitize.js";
 import { AppError } from "../types/common.js";
 
@@ -433,6 +438,7 @@ export class ReportRepository {
     actualSizeBytes: number;
     nowEpoch: number;
     nowIso: string;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<{ report: ReportRecord; orphanTaskAttempt: number }> {
     const reportUpdateExpr = buildSafeUpdateExpression(
       {
@@ -482,7 +488,7 @@ export class ReportRepository {
         updatedAt: params.nowIso,
       });
 
-      await this.db.transactWrite([
+      const ops: TransactOperation[] = [
         reportOp,
         {
           update: {
@@ -505,7 +511,11 @@ export class ReportRepository {
             },
           },
         },
-      ]);
+      ];
+      if (params.outboxEvent) {
+        ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+      }
+      await this.db.transactWrite(ops);
     } else {
       const orphanItem: ReportCleanupTaskRecord = {
         PK: CLEANUP_PENDING_PK,
@@ -524,7 +534,7 @@ export class ReportRepository {
         updatedAt: params.nowIso,
       };
 
-      await this.db.transactWrite([
+      const ops: TransactOperation[] = [
         reportOp,
         {
           put: {
@@ -532,7 +542,11 @@ export class ReportRepository {
             conditionExpression: "attribute_not_exists(PK)",
           },
         },
-      ]);
+      ];
+      if (params.outboxEvent) {
+        ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+      }
+      await this.db.transactWrite(ops);
     }
 
     const confirmedRecord: ReportRecord = {

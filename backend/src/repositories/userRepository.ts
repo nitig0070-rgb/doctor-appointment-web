@@ -106,6 +106,30 @@ export class UserRepository {
     return res.items[0] ?? null;
   }
 
+  async listActiveAdminUserIds(limit = 25): Promise<string[]> {
+    const res = await this.db.query<UserProfileRecord>({
+      indexName: "GSI1",
+      keyConditionExpression: "GSI1PK = :pk",
+      expressionAttributeValues: {
+        ":pk": "USERS#ADMIN",
+      },
+      limit: Math.max(1, Math.min(limit, 50)),
+    });
+    const verifiedIds: string[] = [];
+    for (const candidate of res.items) {
+      const fresh = await this.getByUserId(candidate.userId);
+      if (
+        fresh &&
+        fresh.role === "ADMIN" &&
+        fresh.status === "CONFIRMED" &&
+        fresh.approvalStatus === "ACTIVE"
+      ) {
+        verifiedIds.push(fresh.userId);
+      }
+    }
+    return verifiedIds;
+  }
+
   async markEmailConfirmed(userId: string, now = new Date()): Promise<UserProfileRecord | null> {
     const expr = buildSafeUpdateExpression({
       status: "CONFIRMED",

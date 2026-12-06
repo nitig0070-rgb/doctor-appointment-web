@@ -33,13 +33,18 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | **Payment Refund** | `APPT#<apptId>` | `REFUND#<refundId>` | `PAYMENTS#ALL` | `REFUND#<createdAt>#<refundId>` | `RAZORPAY_REFUND#<razorpayRefundId>` | `META` |
 | **Refund Recovery Task** | `PAYMENT_RECOVERY#REFUND` | `TASK#<leaseExp>#<apptId>#<refundId>` | — | — | — | — |
 | **Payment Webhook Inbox** | `PAYMENT_WEBHOOK#<eventId>` | `META` | `PAYMENT_WEBHOOK#PENDING` *(or `#DEAD_LETTER`)* | `NEXT#<nextRetryAt>#<eventId>` | — | — |
-| **In-App Notification** | `USER#<userId>` | `NOTIF#<createdAt>#<notifId>` | — | — | — | — |
+| **Notification Outbox Event** | `NOTIF_OUTBOX#<outboxId>` | `META` | `NOTIF_OUTBOX#PENDING` *(or `#DEAD_LETTER`)* | `LEASE#<leaseExp>#<outboxId>` | — | — |
+| **Notification Dedup Lock** | `NOTIF_DEDUP#<userId>#<sourceHash>` | `META` | — | — | (uses `ttl`) | — |
+| **In-App Notification (Ordered)** | `USER#<userId>` | `NOTIF#<createdAt>#<notifId>` | — | — | — | — |
+| **Notification Pointer (Strong Lookup)** | `USER#<userId>` | `NOTIF_REF#<notifId>` | — | — | — | — |
+| **Notification Unread Summary** | `USER#<userId>` | `NOTIF_SUMMARY` | — | — | — | — |
 | **Audit Log** | `AUDIT#<YYYY-MM-DD>` | `TS#<createdAt>#<auditId>` | `AUDIT#ACTOR#<actorId>` | `TS#<createdAt>#<auditId>` | `AUDIT#ENTITY#<entityId>` | `TS#<createdAt>#<auditId>` |
 | **Admin Daily Chart Counter** | `STATS#DAILY` | `DATE#<YYYY-MM-DD>` | — | — | — | — |
 | **Admin Status Counter** | `STATS#STATUS` | `STATUS#<status>` | — | — | — | — |
 | **Idempotency Record** | `IDEMP#<userId>#<opId>` | `META` | (uses `ttl`) | — | — | — |
 | **Rate-Limit Bucket** | `RATELIMIT#<scope>#<key>` | `WINDOW#<minuteEpoch>` | (uses `ttl`) | — | — | — |
-| **WebSocket Connection** | `WS#<connectionId>` | `META` | `WS_USER#<userId>` | `CONN#<connectionId>` | (uses `ttl`) | — |
+| **WebSocket Single-Use Ticket** | `WS_TICKET#<sha256Ticket>` | `META` | `WS_TICKET_USER#<userId>` | `TICKET#<issuedAt>#<ticketHash>` | (uses `ttl`) | — |
+| **WebSocket Connection** | `WS#<connectionId>` | `META` | `WS_USER#<userId>` | `CONN#<connectedAt>#<connectionId>` | (uses `ttl`) | — |
 
 ### 1,000+ Record Pagination, Search, Filter & GSI Consistency Strategy
 - Queries use DynamoDB `Query` with `Limit` (default 20, max 50) + opaque base64url-encoded `ExclusiveStartKey` / `LastEvaluatedKey` cursor (never unbounded `Scan` or in-memory slicing).
@@ -156,8 +161,12 @@ Standard error envelope:
 | **Payments** | `POST /payments/webhook` | Public (`X-Razorpay-Signature`) | Raw-byte HMAC verification (with rotated previous secret window), durable inbox before `2xx`, monotonic transitions |
 | **Payments** | `GET /appointments/:apptId/payments` | Owner / Assigned `DOCTOR` / `ADMIN` | Authoritative base-table appointment payment order, attempts, and refunds |
 | **Payments** | `GET /admin/payments` | `ADMIN` only (`403` else) | Paginated global `GSI1` payment attempts and refunds view (`PAYMENTS#ALL`) |
-| **Notifications** | `GET /notifications?cursor=&limit=` | Any authenticated | Caller's in-app notifications |
-| **Notifications** | `PATCH /notifications/:notifId/read` | Owner | Mark notification read |
+| **Notifications** | `POST /realtime/ws-ticket` | Any authenticated (`DOCTOR` approved) | Issue single-use 30s hashed WebSocket handshake ticket |
+| **Notifications** | `GET /notifications?cursor=&limit=&unreadOnly=&category=&since=` | Any authenticated | Caller's strongly consistent in-app notifications + `unreadCount` |
+| **Notifications** | `GET /notifications/unread-count` | Any authenticated | Lightweight caller unread notification count (`NOTIF_SUMMARY`) |
+| **Notifications** | `PATCH /notifications/:notifId/read` | Owner (`NOTIF_REF#`) | Atomically mark notification read & decrement `unreadCount` |
+| **Notifications** | `PATCH /notifications/:notifId/unread` | Owner (`NOTIF_REF#`) | Atomically mark notification unread & increment `unreadCount` |
+| **Notifications** | `POST /notifications/read-all` | Any authenticated | Bounded batch mark-all-read & atomic `unreadCount` decrement |
 | **Admin** | `GET /admin/dashboard/charts?days=14` | `ADMIN` only (`403` else) | Daily appointment counts & status-wise counts |
 | **Admin** | `GET /admin/audit-logs?actorId=&entityId=&date=&cursor=&limit=` | `ADMIN` only (`403` else) | Paginated DynamoDB audit trail |
 | **Admin** | `POST /admin/doctors` | `ADMIN` only (`403` else) | Onboard doctor account + profile |

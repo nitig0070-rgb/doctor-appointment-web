@@ -6,6 +6,10 @@ import {
   type DynamoItem,
   type TransactOperation,
 } from "./dynamoAdapter.js";
+import {
+  buildNotificationOutboxPutOp,
+  type NotificationOutboxEventInput,
+} from "./notificationRepository.js";
 import type { AccountApprovalStatus } from "./userRepository.js";
 
 export type SlotStatus = "AVAILABLE" | "BOOKED" | "BLOCKED";
@@ -228,8 +232,9 @@ export class DoctorRepository {
     approvalStatus: "APPROVED" | "SUSPENDED";
     expectedVersion: number;
     nowIso: string;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<void> {
-    await this.db.transactWrite([
+    const ops: TransactOperation[] = [
       {
         update: {
           key: { PK: `DOCTOR#${params.doctorId}`, SK: "PROFILE" },
@@ -264,7 +269,11 @@ export class DoctorRepository {
           },
         },
       },
-    ]);
+    ];
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
+    await this.db.transactWrite(ops);
   }
 
   async savePendingCognitoSync(input: {

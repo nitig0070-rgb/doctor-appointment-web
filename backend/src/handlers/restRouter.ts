@@ -4,6 +4,7 @@ import { createSecretsLoader, type SecretsLoader } from "../config/secrets.js";
 import { createAppointmentRoutes } from "../handlers/appointmentRoutes.js";
 import { createAuthRoutes } from "../handlers/authRoutes.js";
 import { createDoctorRoutes } from "../handlers/doctorRoutes.js";
+import { createNotificationRoutes } from "../handlers/notificationRoutes.js";
 import { createPaymentRoutes } from "../handlers/paymentRoutes.js";
 import { createPrescriptionRoutes } from "../handlers/prescriptionRoutes.js";
 import { createReportRoutes } from "../handlers/reportRoutes.js";
@@ -13,11 +14,16 @@ import { RateLimiter } from "../middleware/rateLimit.js";
 import { AwsCognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
 import { HttpRazorpayProvider } from "../providers/razorpayProvider.js";
 import { AwsS3StorageProvider } from "../providers/s3StorageProvider.js";
+import {
+  AwsApiGatewayWebSocketPublisher,
+  NoopWebSocketPublisher,
+} from "../providers/websocketProvider.js";
 import { AppointmentRepository } from "../repositories/appointmentRepository.js";
 import { AuditRepository } from "../repositories/auditRepository.js";
 import { DoctorRepository } from "../repositories/doctorRepository.js";
 import { AwsDynamoDbAdapter } from "../repositories/dynamoAdapter.js";
 import { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import { NotificationRepository } from "../repositories/notificationRepository.js";
 import { PaymentRepository } from "../repositories/paymentRepository.js";
 import { PrescriptionRepository } from "../repositories/prescriptionRepository.js";
 import { ReportRepository } from "../repositories/reportRepository.js";
@@ -25,6 +31,7 @@ import { UserRepository } from "../repositories/userRepository.js";
 import { AppointmentService } from "../services/appointmentService.js";
 import { AuthService } from "../services/authService.js";
 import { DoctorService } from "../services/doctorService.js";
+import { NotificationService } from "../services/notificationService.js";
 import { PaymentService } from "../services/paymentService.js";
 import { PrescriptionService } from "../services/prescriptionService.js";
 import { ReportService } from "../services/reportService.js";
@@ -36,6 +43,7 @@ export interface RestRouterDependencies {
   reportService: ReportService;
   prescriptionService: PrescriptionService;
   paymentService: PaymentService;
+  notificationService?: NotificationService;
   jwtVerifier: JwtVerifier;
   corsOrigin: string;
 }
@@ -49,6 +57,7 @@ export function buildRestRoutes(
     | "reportService"
     | "prescriptionService"
     | "paymentService"
+    | "notificationService"
   >
 ): RouteDefinition[] {
   return [
@@ -58,6 +67,9 @@ export function buildRestRoutes(
     ...createReportRoutes(deps.reportService),
     ...createPrescriptionRoutes(deps.prescriptionService),
     ...createPaymentRoutes(deps.paymentService),
+    ...(deps.notificationService
+      ? createNotificationRoutes(deps.notificationService)
+      : []),
   ];
 }
 
@@ -98,8 +110,14 @@ async function createDefaultDependencies(
   const audit = new AuditRepository(db);
   const prescriptions = new PrescriptionRepository(db, audit);
   const payments = new PaymentRepository(db, audit);
+  const notifications = new NotificationRepository(db);
   const idempotency = new IdempotencyService(db);
   const rateLimiter = new RateLimiter(db);
+
+  let notificationService!: NotificationService;
+  const emitOutbox = async (outboxId: string) => {
+    await notificationService.processOutboxEvent(outboxId);
+  };
 
   const authService = new AuthService({
     users,
@@ -113,7 +131,27 @@ async function createDefaultDependencies(
     users,
     cognito,
     audit,
+    onNotificationOutboxCreated: emitOutbox,
   });
+  const wsPublisher = config.WEBSOCKET_ENDPOINT
+    ? new AwsApiGatewayWebSocketPublisher({
+        endpoint: config.WEBSOCKET_ENDPOINT,
+        region: config.AWS_REGION,
+      })
+    : new NoopWebSocketPublisher();
+  notificationService = new NotificationService({
+    notifications,
+    users,
+    doctors,
+    doctorService,
+    audits: audit,
+    wsPublisher,
+    idempotency,
+    rateLimiter,
+    enableNotificationEmails: config.ENABLE_NOTIFICATION_EMAILS === "true",
+    wsEndpoint: config.WEBSOCKET_ENDPOINT,
+  });
+
   const appointmentService = new AppointmentService({
     appointments,
     doctors,
@@ -121,6 +159,7 @@ async function createDefaultDependencies(
     users,
     audit,
     idempotency,
+    onNotificationOutboxCreated: emitOutbox,
   });
   const reportService = new ReportService({
     reports,
@@ -129,6 +168,7 @@ async function createDefaultDependencies(
     storage,
     audits: audit,
     rateLimiter,
+    onNotificationOutboxCreated: emitOutbox,
   });
   const prescriptionService = new PrescriptionService({
     prescriptions,
@@ -139,6 +179,7 @@ async function createDefaultDependencies(
     audits: audit,
     idempotency,
     rateLimiter,
+    onNotificationOutboxCreated: emitOutbox,
   });
   const razorpay = new HttpRazorpayProvider({
     keyId: config.RAZORPAY_KEY_ID,
@@ -153,6 +194,7 @@ async function createDefaultDependencies(
     razorpay,
     secretsLoader,
     rateLimiter,
+    onNotificationOutboxCreated: emitOutbox,
   });
 
   const jwtVerifier = createCognitoJwtVerifier({
@@ -167,6 +209,7 @@ async function createDefaultDependencies(
     reportService,
     prescriptionService,
     paymentService,
+    notificationService,
     jwtVerifier,
     corsOrigin: config.ALLOWED_CORS_ORIGIN,
   };

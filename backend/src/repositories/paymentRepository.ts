@@ -6,6 +6,10 @@ import {
 } from "./dynamoAdapter.js";
 import type { AuditRepository, RecordAuditInput } from "./auditRepository.js";
 import type { AppointmentRecord } from "./appointmentRepository.js";
+import {
+  buildNotificationOutboxPutOp,
+  type NotificationOutboxEventInput,
+} from "./notificationRepository.js";
 import type { AppointmentStatus, PaymentStatus } from "../types/common.js";
 
 export type OrderCreationState =
@@ -596,6 +600,7 @@ export class PaymentRepository {
     orderExpiresAt: number;
     nowIso: string;
     auditInput: RecordAuditInput;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const ops: TransactOperation[] = [
       {
@@ -639,6 +644,9 @@ export class PaymentRepository {
       }),
       this.audit.buildRecordOperation(params.auditInput).operation,
     ];
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
     return ops;
   }
 
@@ -649,6 +657,7 @@ export class PaymentRepository {
     orderExpiresAt: number;
     nowIso: string;
     auditInput: RecordAuditInput;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<PaymentOrderRecord> {
     await this.db.transactWrite(this.buildActivateOrderOps(params));
     return (await this.getPaymentOrder(params.appointment.appointmentId))!;
@@ -703,6 +712,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const ops: TransactOperation[] = [
       {
@@ -756,6 +766,9 @@ export class PaymentRepository {
         },
       });
     }
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
     return ops;
   }
 
@@ -766,6 +779,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<PaymentOrderRecord> {
     await this.db.transactWrite(this.buildMarkAuthorizedOps(params));
     return (await this.getPaymentOrder(params.appointment.appointmentId))!;
@@ -781,6 +795,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const ops: TransactOperation[] = [
       {
@@ -851,6 +866,9 @@ export class PaymentRepository {
         },
       });
     }
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
 
     return ops;
   }
@@ -864,6 +882,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<PaymentOrderRecord> {
     await this.db.transactWrite(this.buildCommitCaptureOps(params));
     return (await this.getPaymentOrder(params.appointment.appointmentId))!;
@@ -875,8 +894,9 @@ export class PaymentRepository {
     captureLock: CapturedPaymentLockRecord;
     auditInput: RecordAuditInput;
     webhookInboxItem: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<void> {
-    await this.db.transactWrite([
+    const ops: TransactOperation[] = [
       {
         put: {
           item: params.captureLock,
@@ -896,7 +916,11 @@ export class PaymentRepository {
           conditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)",
         },
       },
-    ]);
+    ];
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
+    await this.db.transactWrite(ops);
   }
 
   // Tx 6: Record FAILED payment attempt without closing canonical PAYMENT_ORDER
@@ -907,6 +931,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const ops: TransactOperation[] = [
       {
@@ -960,6 +985,9 @@ export class PaymentRepository {
         },
       });
     }
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
     return ops;
   }
 
@@ -970,6 +998,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<PaymentOrderRecord> {
     await this.db.transactWrite(this.buildRecordFailureOps(params));
     return (await this.getPaymentOrder(params.appointment.appointmentId))!;
@@ -1098,10 +1127,11 @@ export class PaymentRepository {
     recoveryTask: RefundRecoveryTaskRecord;
     nowIso: string;
     auditInput: RecordAuditInput;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const nextPending = params.order.pendingRefundAmountPaise + params.refund.amountPaise;
 
-    return [
+    const ops: TransactOperation[] = [
       {
         update: {
           key: { PK: `APPT#${params.appointment.appointmentId}`, SK: "PAYMENT_ORDER" },
@@ -1155,6 +1185,10 @@ export class PaymentRepository {
       }),
       this.audit.buildRecordOperation(params.auditInput).operation,
     ];
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
+    return ops;
   }
 
   async reserveRefundTransaction(params: {
@@ -1164,6 +1198,7 @@ export class PaymentRepository {
     recoveryTask: RefundRecoveryTaskRecord;
     nowIso: string;
     auditInput: RecordAuditInput;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<{ order: PaymentOrderRecord; refund: RefundRecord }> {
     await this.db.transactWrite(this.buildReserveRefundOps(params));
     return {
@@ -1340,6 +1375,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const nextPending = Math.max(0, params.order.pendingRefundAmountPaise - params.refund.amountPaise);
     const nextRefunded = params.order.refundedAmountPaise + params.refund.amountPaise;
@@ -1436,6 +1472,9 @@ export class PaymentRepository {
         },
       });
     }
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
 
     return ops;
   }
@@ -1449,6 +1488,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<{ order: PaymentOrderRecord; refund: RefundRecord }> {
     await this.db.transactWrite(this.buildFinalizeRefundSuccessOps(params));
     return {
@@ -1471,6 +1511,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): TransactOperation[] {
     const nextPending = Math.max(0, params.order.pendingRefundAmountPaise - params.refund.amountPaise);
     const restoredPaymentStatus: PaymentStatus =
@@ -1562,6 +1603,9 @@ export class PaymentRepository {
         },
       });
     }
+    if (params.outboxEvent) {
+      ops.push(buildNotificationOutboxPutOp(params.outboxEvent));
+    }
 
     return ops;
   }
@@ -1576,6 +1620,7 @@ export class PaymentRepository {
     nowIso: string;
     auditInput: RecordAuditInput;
     webhookInboxItem?: WebhookInboxRecord;
+    outboxEvent?: NotificationOutboxEventInput;
   }): Promise<{ order: PaymentOrderRecord; refund: RefundRecord }> {
     await this.db.transactWrite(this.buildReleaseFailedRefundOps(params));
     return {

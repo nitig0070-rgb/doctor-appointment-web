@@ -71,6 +71,29 @@
 
 ---
 
+## Increment 9A — Backend Notifications, Transactional Outbox & WebSocket Infrastructure (Implemented Locally — Pending Approval)
+
+### Key Architectural, Consistency & Security Decisions
+1. **Transactional Notification Outbox (`backend/src/repositories/notificationRepository.ts`, `AppointmentRepository`, `ReportRepository`, `PrescriptionRepository`, `PaymentRepository`, `DoctorRepository`):**
+   - Every domain mutation (`APPOINTMENT_*`, `REPORT_CONFIRMED`, `PRESCRIPTION_*`, `PAYMENT_*`, `DOCTOR_APPROVED`/`SUSPENDED`) persists 1 conditional `Put` (`NOTIF_OUTBOX#<outboxId>`) inside the primary `TransactWriteItems` call so notifications cannot be lost on Lambda crash/timeout.
+   - Fast-path `NotificationService.processOutboxEvent(outboxId)` dispatches immediately after commit (non-fatally), backed by scheduled `NotificationRecoveryFunction` (`rate(2 minutes)`, `ReservedConcurrentExecutions: 1`, `MAX_OUTBOX_ATTEMPTS: 8`, `NotificationRecoveryDeadLetterAlarm`).
+   - Per-recipient `NOTIF_DEDUP#<userId>#<sourceHash>` guarantees replayed webhooks, recovery sweeps, and outbox retries never emit duplicate inbox rows or double-count `unreadCount`.
+2. **Strongly Consistent Notification Lookup (`USER#<userId> / NOTIF_REF#<notifId>` & `NOTIF_SUMMARY`):**
+   - Replaced eventually consistent `GSI2` lookup with a strongly consistent base-table `NOTIF_REF#<notifId>` pointer item written in the same 4-op `TransactWriteItems` as `NOTIF#<createdAt>#<notifId>`, plus atomic `SET isRead` / `ADD unreadCount` updates on `USER#<userId> / NOTIF_SUMMARY`.
+3. **Single-Use Hashed WebSocket Tickets & Connection Management (`backend/src/handlers/websocket.ts`, `backend/src/handlers/notificationRuntime.ts`, `backend/src/providers/websocketProvider.ts`, `infra/sam_template_prod.json`):**
+   - `POST /realtime/ws-ticket` issues 30s single-use opaque tokens stored strictly as SHA-256 hashes (`WS_TICKET#<hash>`), avoiding JWT exposure in WebSocket URLs.
+   - `$connect` rejects client-supplied identity parameters (`userId`/`role`/`token`), redeems the ticket via atomic conditional `UpdateItem` (`#used = :false AND #rev = :false AND #exp > :nowEpoch`), re-verifies base `USER#` and `DOCTOR#` (`APPROVED`) records, and enforces a per-user connection cap (`10`).
+   - `$default` handles `ping`/`pong` heartbeats (`<= 4 KB`), `$disconnect` cleans up `WS#<connectionId>`, and `AwsApiGatewayWebSocketPublisher` prunes stale `410 GoneException` sockets inline. SES notification emails remain gated off (`ENABLE_NOTIFICATION_EMAILS=false`).
+   - Hardening guarantees: canonical ISO normalization for `since` delta queries (`NOTIF#<sinceIso>#`), deterministic per-recipient `notificationId`, CAS contention fallback on concurrent `PATCH /read`/`unread` + multi-chunk `markAllRead`, and DB-first connection deletion before socket close on `DOCTOR_SUSPENDED`.
+
+### Likely Viva Questions & Answers (Increment 9A)
+1. **Why use a transactional outbox instead of pushing WebSocket messages directly from service callbacks?**
+   - If Lambda crashes or times out after committing an appointment/payment/prescription but before calling API Gateway Management API, a fire-and-forget callback loses the notification permanently. Persisting `NOTIF_OUTBOX#` inside the domain transaction lets `NotificationRecoveryFunction` guarantee eventual delivery while `NOTIF_DEDUP#` prevents duplicates.
+2. **Why add `NOTIF_REF#<notifId>` instead of querying `GSI2` for `PATCH /notifications/:notifId/read`?**
+   - `GSI2` is eventually consistent in DynamoDB, so immediate read toggles right after a live WebSocket notification could falsely return `404`. `PK = USER#<userId>, SK = NOTIF_REF#<notifId>` provides strongly consistent O(1) lookup partitioned strictly by `userId`.
+
+---
+
 ## Increment 8 — Razorpay Test Payment Integration & Secrets Manager Bootstrap (Implemented & Testing Locally)
 
 ### Key Architectural, Financial Safety & Operational Decisions

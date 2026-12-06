@@ -8,6 +8,7 @@ import type {
 import type { AuditRepository } from "../repositories/auditRepository.js";
 import type { DoctorRepository } from "../repositories/doctorRepository.js";
 import type { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import type { NotificationOutboxEventInput } from "../repositories/notificationRepository.js";
 import type { UserRepository } from "../repositories/userRepository.js";
 import { safeTextSchema } from "../security/sanitize.js";
 import {
@@ -69,8 +70,18 @@ export class AppointmentService {
       audit: AuditRepository;
       idempotency: IdempotencyService;
       nowSeconds?: () => number;
+      onNotificationOutboxCreated?: (outboxId: string) => Promise<void>;
     }
   ) {}
+
+  private async emitOutboxSafely(outboxId: string): Promise<void> {
+    if (!this.deps.onNotificationOutboxCreated) return;
+    try {
+      await this.deps.onNotificationOutboxCreated(outboxId);
+    } catch {
+      // Outbox event is durably persisted; recovery worker will dispatch it
+    }
+  }
 
   private nowEpoch(): number {
     return this.deps.nowSeconds ? this.deps.nowSeconds() : Math.floor(Date.now() / 1000);
@@ -165,10 +176,26 @@ export class AppointmentService {
           updatedAt: nowIso,
         };
 
+        const outboxEvent: NotificationOutboxEventInput = {
+          outboxId: `obx_appt_book_${appointment.appointmentId}`,
+          eventType: "APPOINTMENT_BOOKED",
+          sourceEventKey: `APPT_BOOKED:${appointment.appointmentId}:v1`,
+          appointmentId: appointment.appointmentId,
+          patientId: appointment.patientId,
+          doctorId: appointment.doctorId,
+          doctorUserId: doctor.userId,
+          appointmentStatus: "PENDING",
+          slotDate: appointment.date,
+          slotStartTime: appointment.startTime,
+          occurredAt: nowIso,
+          nowEpoch,
+        };
+
         await this.deps.appointments.bookAppointmentTransaction({
           appointment,
           expectedSlotVersion: slot.version,
           expectedScheduleVersion: lock?.scheduleVersion ?? null,
+          outboxEvent,
         });
 
         await this.deps.audit.record({
@@ -187,6 +214,8 @@ export class AppointmentService {
           requestId: meta.requestId,
           now: new Date(nowIso),
         });
+
+        await this.emitOutboxSafely(outboxEvent.outboxId);
 
         return appointment;
       },
@@ -365,12 +394,33 @@ export class AppointmentService {
       }
     }
 
+    const apptEventType = `APPOINTMENT_${input.status}` as
+      | "APPOINTMENT_CONFIRMED"
+      | "APPOINTMENT_REJECTED"
+      | "APPOINTMENT_CANCELLED"
+      | "APPOINTMENT_COMPLETED";
+    const outboxEvent: NotificationOutboxEventInput = {
+      outboxId: `obx_appt_${current.appointmentId}_v${current.version + 1}`,
+      eventType: apptEventType,
+      sourceEventKey: `${apptEventType}:${current.appointmentId}:v${current.version + 1}`,
+      appointmentId: current.appointmentId,
+      patientId: current.patientId,
+      doctorId: current.doctorId,
+      appointmentStatus: input.status,
+      paymentStatus: current.paymentStatus,
+      slotDate: current.date,
+      slotStartTime: current.startTime,
+      occurredAt: nowIso,
+      nowEpoch,
+    };
+
     const updated = await this.deps.appointments.transitionStatusTransaction({
       current,
       nextStatus: input.status,
       statusReason: input.reason,
       nowIso,
       releaseSlot,
+      outboxEvent,
     });
 
     await this.deps.audit.record({
@@ -389,6 +439,8 @@ export class AppointmentService {
       requestId: meta.requestId,
       now: new Date(nowIso),
     });
+
+    await this.emitOutboxSafely(outboxEvent.outboxId);
 
     return updated;
   }

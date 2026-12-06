@@ -2,14 +2,20 @@ import { loadBackendConfig } from "../config/env.js";
 import { createSecretsLoader, type SecretsLoader } from "../config/secrets.js";
 import { AwsCognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
 import { HttpRazorpayProvider } from "../providers/razorpayProvider.js";
+import {
+  AwsApiGatewayWebSocketPublisher,
+  NoopWebSocketPublisher,
+} from "../providers/websocketProvider.js";
 import { AppointmentRepository } from "../repositories/appointmentRepository.js";
 import { AuditRepository } from "../repositories/auditRepository.js";
 import { DoctorRepository } from "../repositories/doctorRepository.js";
 import { AwsDynamoDbAdapter } from "../repositories/dynamoAdapter.js";
 import { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import { NotificationRepository } from "../repositories/notificationRepository.js";
 import { PaymentRepository } from "../repositories/paymentRepository.js";
 import { UserRepository } from "../repositories/userRepository.js";
 import { DoctorService } from "../services/doctorService.js";
+import { NotificationService } from "../services/notificationService.js";
 import {
   PaymentService,
   type PaymentRecoverySweepResult,
@@ -33,16 +39,34 @@ async function createDefaultPaymentService(
     clientId: config.COGNITO_CLIENT_ID,
   });
 
+  const users = new UserRepository(db);
   const doctors = new DoctorRepository(db);
   const appointments = new AppointmentRepository(db, doctors);
   const audits = new AuditRepository(db);
   const payments = new PaymentRepository(db, audits);
   const idempotency = new IdempotencyService(db);
+  const notifications = new NotificationRepository(db);
   const doctorService = new DoctorService({
     doctors,
-    users: new UserRepository(db),
+    users,
     cognito,
     audit: audits,
+  });
+  const wsPublisher = config.WEBSOCKET_ENDPOINT
+    ? new AwsApiGatewayWebSocketPublisher({
+        endpoint: config.WEBSOCKET_ENDPOINT,
+        region: config.AWS_REGION,
+      })
+    : new NoopWebSocketPublisher();
+  const notificationService = new NotificationService({
+    notifications,
+    users,
+    doctors,
+    doctorService,
+    audits,
+    wsPublisher,
+    enableNotificationEmails: config.ENABLE_NOTIFICATION_EMAILS === "true",
+    wsEndpoint: config.WEBSOCKET_ENDPOINT,
   });
 
   const razorpay = new HttpRazorpayProvider({
@@ -58,6 +82,9 @@ async function createDefaultPaymentService(
     idempotency,
     razorpay,
     secretsLoader,
+    onNotificationOutboxCreated: async (outboxId) => {
+      await notificationService.processOutboxEvent(outboxId);
+    },
   });
 }
 
