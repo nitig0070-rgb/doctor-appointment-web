@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:web:unit": "node --import ./backend/node_modules/tsx/dist/loader.mjs --test tests/web/w1AuthAndApi.test.ts tests/web/w2ServicesAndGuards.test.ts tests/web/w3RealtimeAndSync.test.ts",
+    "test:web:ui": "vitest run --config vitest.config.ts",
+    "test:web": "npm run test:web:unit && npm run test:web:ui"
   },
   "dependencies": {
     "next": "16.5.0",
@@ -15,12 +18,17 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^4.7.0",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
+    "jsdom": "^26.1.0",
     "tailwindcss": "4.3.3",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^3.2.7"
   }
 }
