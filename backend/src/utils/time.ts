@@ -67,6 +67,15 @@ export function formatUtcEpochAsIstDate(epochSeconds: number): string {
   return new Date(istMs).toISOString().slice(0, 10);
 }
 
+/**
+ * Shifts a strict YYYY-MM-DD calendar date by deltaDays without local-host timezone drift.
+ */
+export function shiftIstCalendarDate(dateStr: string, deltaDays: number): string {
+  const { year, month, day } = parseStrictCalendarDate(dateStr);
+  const utcMs = Date.UTC(year, month - 1, day) + deltaDays * 86_400_000;
+  return new Date(utcMs).toISOString().slice(0, 10);
+}
+
 export function validateSlotWindow(params: {
   date: string;
   startTime: string;

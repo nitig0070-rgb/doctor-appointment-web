@@ -17,6 +17,7 @@ import { PrescriptionRepository } from "../../../backend/src/repositories/prescr
 import { ReportRepository } from "../../../backend/src/repositories/reportRepository.js";
 import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
 import { AppointmentService } from "../../../backend/src/services/appointmentService.js";
+import { AdminService } from "../../../backend/src/services/adminService.js";
 import { AuthService } from "../../../backend/src/services/authService.js";
 import { DoctorService } from "../../../backend/src/services/doctorService.js";
 import { NotificationService } from "../../../backend/src/services/notificationService.js";
@@ -240,6 +241,11 @@ describe("Unified REST Router Entrypoint Integration", () => {
       nowSeconds,
       onNotificationOutboxCreated: emitOutbox,
     });
+    const adminService = new AdminService({
+      appointments,
+      audit,
+      nowSeconds,
+    });
 
     await users.createUserProfile({
       userId: patientCaller.userId,
@@ -279,6 +285,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       prescriptionService,
       paymentService,
       notificationService,
+      adminService,
       jwtVerifier: testJwtVerifier,
       corsOrigin: "http://localhost:3000",
     });
@@ -614,5 +621,74 @@ describe("Unified REST Router Entrypoint Integration", () => {
     expect((JSON.parse(markReadRes.body) as { unreadCount: number }).unreadCount).toBe(
       notifListBody.unreadCount - 1
     );
+
+    // Mounted Stage W0 Admin charts & audit-logs routes
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: "/admin/dashboard/charts",
+            caller: patientCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(403);
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: "/admin/audit-logs",
+            caller: doctorCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(403);
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: "/admin/dashboard/charts",
+          })
+        )
+      ).statusCode
+    ).toBe(401);
+
+    const chartsRes = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: "/admin/dashboard/charts",
+        caller: adminCaller,
+        query: { days: "7" },
+      })
+    );
+    expect(chartsRes.statusCode).toBe(200);
+    const chartsBody = JSON.parse(chartsRes.body) as {
+      timezone: string;
+      statusCounts: Record<string, number>;
+      totalBookedInRange: number;
+      dailyCounts: Array<{ date: string; bookedCount: number }>;
+    };
+    expect(chartsBody.timezone).toBe("Asia/Kolkata");
+    expect(chartsBody.totalBookedInRange).toBe(1);
+    expect(chartsBody.dailyCounts.find((d) => d.date === "2026-12-12")?.bookedCount).toBe(1);
+    expect(chartsBody.statusCounts.CONFIRMED).toBe(1);
+
+    const auditsRes = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: "/admin/audit-logs",
+        caller: adminCaller,
+        query: { entityId: appointmentId, limit: "5" },
+      })
+    );
+    expect(auditsRes.statusCode).toBe(200);
+    const auditsBody = JSON.parse(auditsRes.body) as {
+      items: Array<{ entityId: string; action: string }>;
+    };
+    expect(auditsBody.items.length).toBeGreaterThanOrEqual(2);
+    expect(auditsBody.items.every((item) => item.entityId === appointmentId)).toBe(true);
   });
 });

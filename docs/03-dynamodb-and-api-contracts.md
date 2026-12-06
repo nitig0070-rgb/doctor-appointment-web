@@ -143,8 +143,8 @@ Standard error envelope:
 | **Appointments** | `GET /appointments/:apptId` | Owner / Assigned / `ADMIN` | Appointment details |
 | **Appointments** | `PATCH /appointments/:apptId/status` | `DOCTOR` / `PATIENT` / `ADMIN` | Confirm, reject, or cancel + stats/audit/realtime/email |
 | **Appointments** | `DELETE /appointments/:apptId` | `ADMIN` / Owner (`PENDING`) | Cancel/delete appointment + audit log |
-| **Reports** | `POST /appointments/:apptId/reports/presign-upload` | `PATIENT` (owner) | Validate extension/MIME/size (`<= 5 MB`), create `PENDING_UPLOAD` + cleanup index, return 60s staging PUT URL (`If-None-Match: *`) |
-| **Reports** | `POST /appointments/:apptId/reports/confirm` | `PATIENT` (owner) | Atomic `PENDING_UPLOAD -> CONFIRMING -> CONFIRMED` (or idempotent `200` if confirmed), verify S3 size & magic bytes, promote to immutable `validated/` key |
+| **Reports** | `POST /appointments/:apptId/reports/upload-url` | `PATIENT` (owner) | Validate extension/MIME/size (`<= 5 MB`), create `PENDING_UPLOAD` + cleanup index, return 300s staging PUT URL (`If-None-Match: *`) |
+| **Reports** | `POST /appointments/:apptId/reports/:reportId/confirm` | `PATIENT` (owner) | Atomic `PENDING_UPLOAD -> CONFIRMING -> CONFIRMED` (or idempotent `200` if confirmed), verify S3 size & magic bytes, promote to immutable `validated/` key |
 | **Reports** | `GET /appointments/:apptId/reports` | `PATIENT` (owner) / Assigned approved `DOCTOR` / `ADMIN` (metadata) | List sanitized `CONFIRMED` report metadata (no internal S3 keys/bucket names) |
 | **Reports** | `GET /appointments/:apptId/reports/:reportId/download-url` | `PATIENT` (owner) / Assigned approved `DOCTOR` (**`ADMIN` blocked `403`**) | Authorize caller & `CONFIRMED` state, return 60s attachment GET URL for validated immutable object |
 | **Prescriptions** | `POST /appointments/:apptId/prescriptions` | Assigned approved `DOCTOR` (`CONFIRMED` appt only) | Create canonical prescription v1 (`6`-item conditional tx + atomic `AuditRepository` log + `Idempotency-Key`) |
@@ -167,6 +167,6 @@ Standard error envelope:
 | **Notifications** | `PATCH /notifications/:notifId/read` | Owner (`NOTIF_REF#`) | Atomically mark notification read & decrement `unreadCount` |
 | **Notifications** | `PATCH /notifications/:notifId/unread` | Owner (`NOTIF_REF#`) | Atomically mark notification unread & increment `unreadCount` |
 | **Notifications** | `POST /notifications/read-all` | Any authenticated | Bounded batch mark-all-read & atomic `unreadCount` decrement |
-| **Admin** | `GET /admin/dashboard/charts?days=14` | `ADMIN` only (`403` else) | Daily appointment counts & status-wise counts |
-| **Admin** | `GET /admin/audit-logs?actorId=&entityId=&date=&cursor=&limit=` | `ADMIN` only (`403` else) | Paginated DynamoDB audit trail |
+| **Admin** | `GET /admin/dashboard/charts?days=14` | `ADMIN` only (`403` else) | Aggregate `STATS#DAILY` (`days=1..90` trailing + upcoming `Asia/Kolkata` windows, missing dates 0-filled) and `STATS#STATUS` (`PENDING`, `CONFIRMED`, `REJECTED`, `CANCELLED`, `COMPLETED`) |
+| **Admin** | `GET /admin/audit-logs?date=&actorId=&entityId=&limit=&cursor=` | `ADMIN` only (`403` else) | Paginated DynamoDB audit trail (single active filter: `date`, `actorId`, or `entityId`; defaults to UTC date partition; `limit=1..50`; sensitive fields redacted and internal keys stripped) |
 | **Admin** | `POST /admin/doctors` | `ADMIN` only (`403` else) | Onboard doctor account + profile |

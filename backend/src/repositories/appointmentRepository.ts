@@ -72,6 +72,24 @@ export interface StatusAppointmentIndexRecord extends DynamoItem {
   updatedAt: string;
 }
 
+export interface DailyStatsRecord extends DynamoItem {
+  bookedCount?: number;
+  updatedAt?: string;
+}
+
+export interface StatusStatsRecord extends DynamoItem {
+  count?: number;
+  updatedAt?: string;
+}
+
+const ALL_APPOINTMENT_STATUSES: readonly AppointmentStatus[] = [
+  "PENDING",
+  "CONFIRMED",
+  "REJECTED",
+  "CANCELLED",
+  "COMPLETED",
+];
+
 export class AppointmentRepository {
   constructor(
     private readonly db: DynamoDbAdapter,
@@ -491,5 +509,73 @@ export class AppointmentRepository {
       scanIndexForward: false,
       maxPages: params.maxPages,
     });
+  }
+
+  async getDashboardCounters(params: {
+    startDate: string;
+    endDate: string;
+  }): Promise<{
+    dailyByDate: Record<string, number>;
+    statusCounts: Record<AppointmentStatus, number>;
+  }> {
+    const dailyByDate: Record<string, number> = {};
+    let dailyCursor: Record<string, unknown> | undefined;
+    for (let page = 0; page < 10; page += 1) {
+      const res = await this.db.query<DailyStatsRecord>({
+        keyConditionExpression: "PK = :pk AND SK BETWEEN :fromSk AND :toSk",
+        expressionAttributeValues: {
+          ":pk": "STATS#DAILY",
+          ":fromSk": `DATE#${params.startDate}`,
+          ":toSk": `DATE#${params.endDate}`,
+        },
+        scanIndexForward: true,
+        exclusiveStartKey: dailyCursor,
+      });
+      for (const item of res.items) {
+        if (typeof item.SK === "string" && item.SK.startsWith("DATE#")) {
+          const dateKey = item.SK.slice("DATE#".length);
+          const count = typeof item.bookedCount === "number" ? item.bookedCount : 0;
+          dailyByDate[dateKey] = Math.max(0, count);
+        }
+      }
+      dailyCursor = res.lastEvaluatedKey;
+      if (!dailyCursor) break;
+    }
+
+    const statusCounts: Record<AppointmentStatus, number> = {
+      PENDING: 0,
+      CONFIRMED: 0,
+      REJECTED: 0,
+      CANCELLED: 0,
+      COMPLETED: 0,
+    };
+    let statusCursor: Record<string, unknown> | undefined;
+    for (let page = 0; page < 5; page += 1) {
+      const res = await this.db.query<StatusStatsRecord>({
+        keyConditionExpression: "PK = :pk AND begins_with(SK, :prefix)",
+        expressionAttributeValues: {
+          ":pk": "STATS#STATUS",
+          ":prefix": "STATUS#",
+        },
+        scanIndexForward: true,
+        exclusiveStartKey: statusCursor,
+      });
+      for (const item of res.items) {
+        if (typeof item.SK === "string" && item.SK.startsWith("STATUS#")) {
+          const statusKey = item.SK.slice("STATUS#".length) as AppointmentStatus;
+          if ((ALL_APPOINTMENT_STATUSES as readonly string[]).includes(statusKey)) {
+            const rawCount = typeof item.count === "number" ? item.count : 0;
+            statusCounts[statusKey] = Math.max(0, rawCount);
+          }
+        }
+      }
+      statusCursor = res.lastEvaluatedKey;
+      if (!statusCursor) break;
+    }
+
+    return {
+      dailyByDate,
+      statusCounts,
+    };
   }
 }

@@ -1,6 +1,7 @@
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
 import { loadBackendConfig } from "../config/env.js";
 import { createSecretsLoader, type SecretsLoader } from "../config/secrets.js";
+import { createAdminRoutes } from "../handlers/adminRoutes.js";
 import { createAppointmentRoutes } from "../handlers/appointmentRoutes.js";
 import { createAuthRoutes } from "../handlers/authRoutes.js";
 import { createDoctorRoutes } from "../handlers/doctorRoutes.js";
@@ -28,6 +29,7 @@ import { PaymentRepository } from "../repositories/paymentRepository.js";
 import { PrescriptionRepository } from "../repositories/prescriptionRepository.js";
 import { ReportRepository } from "../repositories/reportRepository.js";
 import { UserRepository } from "../repositories/userRepository.js";
+import { AdminService } from "../services/adminService.js";
 import { AppointmentService } from "../services/appointmentService.js";
 import { AuthService } from "../services/authService.js";
 import { DoctorService } from "../services/doctorService.js";
@@ -44,6 +46,7 @@ export interface RestRouterDependencies {
   prescriptionService: PrescriptionService;
   paymentService: PaymentService;
   notificationService?: NotificationService;
+  adminService?: AdminService;
   jwtVerifier: JwtVerifier;
   corsOrigin: string;
 }
@@ -58,6 +61,7 @@ export function buildRestRoutes(
     | "prescriptionService"
     | "paymentService"
     | "notificationService"
+    | "adminService"
   >
 ): RouteDefinition[] {
   return [
@@ -70,6 +74,7 @@ export function buildRestRoutes(
     ...(deps.notificationService
       ? createNotificationRoutes(deps.notificationService)
       : []),
+    ...(deps.adminService ? createAdminRoutes(deps.adminService) : []),
   ];
 }
 
@@ -196,6 +201,10 @@ async function createDefaultDependencies(
     rateLimiter,
     onNotificationOutboxCreated: emitOutbox,
   });
+  const adminService = new AdminService({
+    appointments,
+    audit,
+  });
 
   const jwtVerifier = createCognitoJwtVerifier({
     userPoolId: config.COGNITO_USER_POOL_ID,
@@ -210,6 +219,7 @@ async function createDefaultDependencies(
     prescriptionService,
     paymentService,
     notificationService,
+    adminService,
     jwtVerifier,
     corsOrigin: config.ALLOWED_CORS_ORIGIN,
   };

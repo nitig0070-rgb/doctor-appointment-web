@@ -71,7 +71,29 @@
 
 ---
 
-## Increment 9A — Backend Notifications, Transactional Outbox & WebSocket Infrastructure (Implemented Locally — Pending Approval)
+## Increment 9B (Stage W0) — Admin Dashboard Charts & Audit Log REST APIs (Implemented Locally — Pending Approval)
+
+### Key Architectural, Timezone & Security Decisions
+1. **Aggregation Over Existing Counter Schemas (`AppointmentRepository.getDashboardCounters`, `AdminService.getDashboardCharts`):**
+   - Reused existing `PK = "STATS#DAILY", SK = "DATE#<YYYY-MM-DD>"` (`bookedCount`) and `PK = "STATS#STATUS", SK = "STATUS#<status>"` (`count`) records via bounded `Query` operations (`BETWEEN` for daily dates, `begins_with("STATUS#")` for statuses) with zero schema changes.
+   - Computed exact `Asia/Kolkata` (`+05:30`) date boundaries using `formatUtcEpochAsIstDate` + `shiftIstCalendarDate` (strict UTC calendar arithmetic so server local timezone never shifts dates), validating `days` strictly within `1..90` (default `14`).
+   - Returned zero-filled chronological `dailyCounts` for the trailing `days` window (`startDate..endDate`), plus `upcomingDailyCounts` for `[endDate+1..endDate+days]` from the same single query so both historical and scheduled/seeded upcoming dates (`seedAppointments.ts`) render cleanly, and initialized all 5 canonical `AppointmentStatus` keys safely when counters are missing or negative.
+2. **Audit Querying, Filter Ambiguity Guard & Redaction (`AdminService.listAuditLogs`, `adminRoutes.ts`):**
+   - Wraps existing `AuditRepository.queryLogs` supporting `date` (`PK = AUDIT#<YYYY-MM-DD>`), `actorId` (`GSI1`), or `entityId` (`GSI2`) with `limit` bounded `1..50` (default `20`), strict calendar date check, XSS/SQLi payload checks via `safeTextSchema`, and opaque cursor pagination.
+   - Explicitly rejects conflicting multi-index filter combinations (`actorId` + `entityId`, or `date` combined with `actorId`/`entityId`) with `400 BAD_REQUEST` rather than silently ignoring secondary filters.
+   - Strips internal DynamoDB keys (`PK`, `SK`, `GSI*`) and re-applies `redactSensitiveAuditFields` on `before`/`after` payloads defensively at read time so secrets, OTPs, tokens, signed URLs, and clinical prescription data are never exposed.
+3. **Strict RBAC & Docs Alignment:**
+   - Enforces `requireRole(caller, ["ADMIN"])` on both endpoints (`401` unauthenticated, `403` for `PATIENT`/`DOCTOR`) and corrected stale report route paths in `docs/03-dynamodb-and-api-contracts.md` (`/upload-url` and `/:reportId/confirm`).
+
+### Likely Viva Questions & Answers (Increment 9B Stage W0)
+1. **Why avoid `Scan` when building the Admin dashboard charts and audit log viewer?**
+   - `Scan` reads the entire table and scales `O(N)` with read capacity/cost. Instead, `STATS#DAILY` and `STATS#STATUS` pre-aggregate counters atomically inside appointment transactions (`O(days)` bounded `Query`), and `AuditRepository.queryLogs` targets partition-keyed `AUDIT#<YYYY-MM-DD>`, `GSI1` (`actorId`), or `GSI2` (`entityId`) directly.
+2. **Why shift calendar dates with `Date.UTC` arithmetic (`shiftIstCalendarDate`) instead of `new Date().setDate(...)`?**
+   - Using host-local `Date` methods introduces drift across daylight-saving/UTC server environments around midnight IST (`18:30Z–23:59Z`). Converting `nowEpoch` into `YYYY-MM-DD` in `+05:30` first and stepping whole calendar days in UTC keeps date windows identical regardless of AWS region or developer timezone.
+
+---
+
+## Increment 9A — Backend Notifications, Transactional Outbox & WebSocket Infrastructure (Committed Locally)
 
 ### Key Architectural, Consistency & Security Decisions
 1. **Transactional Notification Outbox (`backend/src/repositories/notificationRepository.ts`, `AppointmentRepository`, `ReportRepository`, `PrescriptionRepository`, `PaymentRepository`, `DoctorRepository`):**
