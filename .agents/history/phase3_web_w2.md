@@ -1,0 +1,47 @@
+# Phase 3 Web Integration — Stage W2 History (`doctor-appointment-web`)
+
+**Completed Locally:** Pending review & local Git commit approval  
+**Framework Baseline:** Next.js `16.5.0` (App Router + `cacheComponents` + `partialPrefetching`), React `19.3.1`, TypeScript `^5`, Tailwind CSS `4.3.3` (zero added runtime dependencies)
+
+---
+
+## Summary of Changes
+
+### W2.1 — Shared UI Primitives, Role Guard, Navigation & REST Notifications
+- Extended DTOs and domain validators in [lib/types/api.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/lib/types/api.ts) and [lib/validation/clinic.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/lib/validation/clinic.ts) (`evaluateRouteAccess`, `parseAccountRestriction`, `getDefaultDashboardForRole`, `validateDoctorSlotInput`, `validateReportFile`, `generateIdempotencyKey`, `formatInrFromPaise`).
+- Extended [features/auth/hooks/useAuth.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/auth/hooks/useAuth.tsx) to extract structured `403` `error.details` (`ACCOUNT_SUSPENDED` vs `DOCTOR_PENDING_APPROVAL`) into `accountRestriction`.
+- Built reusable UI components: [StatusBadge.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/ui/StatusBadge.tsx), [DataState.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/ui/DataState.tsx), [PaginationControls.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/ui/PaginationControls.tsx) (handling `pageBudgetExhausted` + `hasMore`), [RoleGuard.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/layout/RoleGuard.tsx), and [AppShell.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/layout/AppShell.tsx).
+- Implemented W2 REST notification layer ([notificationsApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/notifications/services/notificationsApi.ts), [useNotifications.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/notifications/hooks/useNotifications.tsx), [NotificationBell.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/notifications/NotificationBell.tsx), [NotificationDrawer.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/components/notifications/NotificationDrawer.tsx), [app/notifications/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/notifications/page.tsx)) with optimistic read/unread rollback and `hasMore` loop for `read-all` (WebSocket real-time push reserved for W3).
+- Wired `AuthProvider` and `NotificationProvider` in [app/layout.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/layout.tsx) and role redirect landing in [app/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/page.tsx).
+
+### W2.2 — Authentication Screens
+- Built [LoginOtpForm.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/auth/components/LoginOtpForm.tsx), [RegisterOtpForm.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/auth/components/RegisterOtpForm.tsx), [app/(auth)/login/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/(auth)/login/page.tsx) (wrapped in `<Suspense>` for `useSearchParams` compatibility with `cacheComponents: true`), and [app/(auth)/register/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/(auth)/register/page.tsx).
+
+### W2.3 — Patient Portal
+- Added typed services: [doctorsApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/doctors/services/doctorsApi.ts), [appointmentsApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/appointments/services/appointmentsApi.ts), [reportsApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/reports/services/reportsApi.ts) (direct S3 `PUT` strips `Authorization` header), [prescriptionsApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/prescriptions/services/prescriptionsApi.ts), and [paymentsApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/payments/services/paymentsApi.ts) (on-demand Razorpay `checkout.js` loader + backend verify/fail recording).
+- Built Patient pages: [app/patient/dashboard/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/patient/dashboard/page.tsx), [app/patient/doctors/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/patient/doctors/page.tsx), [app/patient/appointments/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/patient/appointments/page.tsx), [app/patient/appointments/[apptId]/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/patient/appointments/[apptId]/page.tsx), and [app/patient/prescriptions/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/patient/prescriptions/page.tsx).
+
+### W2.4 — Doctor Portal
+- Built Doctor pages: [app/doctor/dashboard/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/doctor/dashboard/page.tsx), [app/doctor/slots/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/doctor/slots/page.tsx), [app/doctor/appointments/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/doctor/appointments/page.tsx), [app/doctor/appointments/[apptId]/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/doctor/appointments/[apptId]/page.tsx) (Confirm/Reject/Complete transitions, confirmed report signed download, Prescription v1 create & CAS `expectedVersion` amend while `CONFIRMED`, version history), and [app/doctor/prescriptions/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/doctor/prescriptions/page.tsx).
+
+### W2.5 — Admin Portal (Strict Clinical Privacy Enforced)
+- Built [adminApi.ts](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/admin/services/adminApi.ts), accessible inline SVG [AdminCharts.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/features/admin/components/AdminCharts.tsx), and Admin pages: [app/admin/dashboard/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/admin/dashboard/page.tsx), [app/admin/doctors/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/admin/doctors/page.tsx), [app/admin/appointments/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/admin/appointments/page.tsx), [app/admin/payments/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/admin/payments/page.tsx), and [app/admin/audit-logs/page.tsx](file:///c:/Users/Pc/Documents/Doctor-Appointment-System/doctor-appointment-web/app/admin/audit-logs/page.tsx) (single active filter selector for `date` / `actorId` / `entityId`).
+
+---
+
+## Verification Executed After Final Edits
+- Web W1 + W2 tests (`node --import ./backend/node_modules/tsx/dist/loader.mjs --test tests/web/w1AuthAndApi.test.ts tests/web/w2ServicesAndGuards.test.ts`): **11 passed, 0 failed** (4 W2 tests covering RBAC/`RoleGuard`, IST slot & report validators, pre-signed S3 `PUT` header isolation + `Idempotency-Key` + notification `read-all` batching, and static Admin privacy isolation).
+- Root TypeScript check (`npx tsc --noEmit`): **0 errors**.
+- ESLint (`npm run lint`): **0 errors, 0 warnings**.
+- Production build (`npm run build` / Next.js `16.5.0` Turbopack): **Passed** (all 22 routes built).
+- Backend Vitest suite (`npm --prefix backend run test`): **31 passed, 1 skipped** (`125 passed, 1 skipped`, skipped: `dynamoLocal.integration.test.ts`).
+
+---
+
+## Architectural & Viva Q&A
+- **Why does `RoleGuard` never rely solely on `sessionStorage` user hints?**  
+  Client storage is user-controllable. `RoleGuard` blocks protected domain requests in `"loading"` until `GET /me` returns the authoritative server profile and role/approval status.
+- **How are pending vs. suspended doctors separated safely on Web?**  
+  Unauthenticated `POST /auth/otp/request` enforces anti-enumeration by returning a uniform `200 OK` without sending an OTP. Authenticated `GET /me` and `POST /auth/otp/verify` return `403` with structured `error.details.reason` (`DOCTOR_PENDING_APPROVAL` vs `ACCOUNT_SUSPENDED`), parsed deterministically via `parseAccountRestriction`.
+- **How is Admin medical privacy enforced in W2 UI?**  
+  Static assertions in `tests/web/w2ServicesAndGuards.test.ts` verify zero `reportsApi`, `/download-url`, `prescriptionsApi`, or `/prescriptions` references across `features/admin/*` and `app/admin/*`, backing server-side `403` RBAC guards.

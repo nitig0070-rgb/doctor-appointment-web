@@ -14,6 +14,7 @@ import {
   type SessionEndReason,
 } from "../../../lib/auth/session";
 import type {
+  AccountRestrictionInfo,
   AuthoritativeUserProfile,
   ConfirmRegistrationRequest,
   ConfirmRegistrationResponse,
@@ -25,6 +26,7 @@ import type {
   ResendRegistrationRequest,
   ResendRegistrationResponse,
 } from "../../../lib/types/api";
+import { parseAccountRestriction } from "../../../lib/validation/clinic";
 import { createAuthApi } from "../services/authApi";
 
 export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
@@ -33,6 +35,7 @@ export interface AuthContextValue {
   status: AuthStatus;
   profile: AuthoritativeUserProfile | null;
   sessionEndReason: SessionEndReason | null;
+  accountRestriction: AccountRestrictionInfo | null;
   register: (input: RegisterRequest) => Promise<RegisterResponse>;
   confirmRegistration: (
     input: ConfirmRegistrationRequest
@@ -43,6 +46,7 @@ export interface AuthContextValue {
   requestLoginOtp: (input: OtpRequestPayload) => Promise<OtpRequestResponse>;
   verifyLoginOtp: (input: OtpVerifyPayload) => Promise<AuthoritativeUserProfile>;
   refreshProfile: () => Promise<AuthoritativeUserProfile | null>;
+  clearAccountRestriction: () => void;
   logout: () => void;
 }
 
@@ -55,6 +59,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [profile, setProfile] = useState<AuthoritativeUserProfile | null>(null);
   const [sessionEndReason, setSessionEndReason] = useState<SessionEndReason | null>(null);
+  const [accountRestriction, setAccountRestriction] =
+    useState<AccountRestrictionInfo | null>(null);
+
+  const hydrateAuthoritativeProfile = useCallback(async () => {
+    if (!sessionManager.hasStoredSession()) {
+      return null;
+    }
+    try {
+      const me = await authApi.getMe();
+      setAccountRestriction(null);
+      return me;
+    } catch (err) {
+      const restriction = parseAccountRestriction(err);
+      if (restriction) {
+        setAccountRestriction(restriction);
+        sessionManager.clearSession("unauthorized");
+        return null;
+      }
+      sessionManager.clearSession("expired");
+      return null;
+    }
+  }, [authApi, sessionManager]);
 
   useEffect(() => {
     let mounted = true;
@@ -70,11 +96,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setProfile(event.profile);
         setStatus("authenticated");
         setSessionEndReason(null);
+        setAccountRestriction(null);
       }
     });
 
     void (async () => {
-      const hydrated = await authApi.hydrateSession();
+      const hydrated = await hydrateAuthoritativeProfile();
       if (!mounted) return;
       if (hydrated) {
         setProfile(hydrated);
@@ -90,21 +117,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       mounted = false;
       unsubscribe();
     };
-  }, [authApi, sessionManager]);
+  }, [hydrateAuthoritativeProfile, sessionManager]);
 
   const verifyLoginOtp = useCallback(
     async (input: OtpVerifyPayload): Promise<AuthoritativeUserProfile> => {
-      const res = await authApi.verifyLoginOtp(input);
-      setProfile(res.profile);
-      setStatus("authenticated");
-      setSessionEndReason(null);
-      return res.profile;
+      setAccountRestriction(null);
+      try {
+        const res = await authApi.verifyLoginOtp(input);
+        setProfile(res.profile);
+        setStatus("authenticated");
+        setSessionEndReason(null);
+        return res.profile;
+      } catch (err) {
+        const restriction = parseAccountRestriction(err);
+        if (restriction) {
+          setAccountRestriction(restriction);
+          setProfile(null);
+          setStatus("unauthenticated");
+        }
+        throw err;
+      }
     },
     [authApi]
   );
 
   const refreshProfile = useCallback(async () => {
-    const updated = await authApi.hydrateSession();
+    const updated = await hydrateAuthoritativeProfile();
     if (updated) {
       setProfile(updated);
       setStatus("authenticated");
@@ -113,9 +151,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStatus("unauthenticated");
     }
     return updated;
-  }, [authApi]);
+  }, [hydrateAuthoritativeProfile]);
+
+  const clearAccountRestriction = useCallback(() => {
+    setAccountRestriction(null);
+  }, []);
 
   const logout = useCallback(() => {
+    setAccountRestriction(null);
     authApi.logout();
     setProfile(null);
     setStatus("unauthenticated");
@@ -127,16 +170,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       status,
       profile,
       sessionEndReason,
+      accountRestriction,
       register: authApi.register,
       confirmRegistration: authApi.confirmRegistration,
       resendRegistrationCode: authApi.resendRegistrationCode,
       requestLoginOtp: authApi.requestLoginOtp,
       verifyLoginOtp,
       refreshProfile,
+      clearAccountRestriction,
       logout,
     }),
     [
+      accountRestriction,
       authApi,
+      clearAccountRestriction,
       logout,
       profile,
       refreshProfile,
