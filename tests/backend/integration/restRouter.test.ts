@@ -1,18 +1,23 @@
 import type { APIGatewayProxyEvent } from "aws-lambda";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createRestRouterHandler } from "../../../backend/src/handlers/restRouter.js";
+import { loadBackendConfig } from "../../../backend/src/config/env.js";
+import { createSecretsLoader } from "../../../backend/src/config/secrets.js";
 import type { JwtVerifier } from "../../../backend/src/middleware/auth.js";
 import { RateLimiter } from "../../../backend/src/middleware/rateLimit.js";
+import { computeCheckoutSignature } from "../../../backend/src/providers/razorpayProvider.js";
 import { AppointmentRepository } from "../../../backend/src/repositories/appointmentRepository.js";
 import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
 import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
 import { IdempotencyService } from "../../../backend/src/repositories/idempotencyRepository.js";
+import { PaymentRepository } from "../../../backend/src/repositories/paymentRepository.js";
 import { PrescriptionRepository } from "../../../backend/src/repositories/prescriptionRepository.js";
 import { ReportRepository } from "../../../backend/src/repositories/reportRepository.js";
 import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
 import { AppointmentService } from "../../../backend/src/services/appointmentService.js";
 import { AuthService } from "../../../backend/src/services/authService.js";
 import { DoctorService } from "../../../backend/src/services/doctorService.js";
+import { PaymentService } from "../../../backend/src/services/paymentService.js";
 import { PrescriptionService } from "../../../backend/src/services/prescriptionService.js";
 import { ReportService } from "../../../backend/src/services/reportService.js";
 import type { AuthenticatedUser } from "../../../backend/src/types/common.js";
@@ -21,6 +26,7 @@ import {
   InMemoryEmailProvider,
   LocalCognitoTestHarness,
 } from "../helpers/mockCognitoAndEmail.js";
+import { InMemoryRazorpayTestHarness } from "../helpers/mockRazorpay.js";
 import { MockS3StorageProvider } from "../helpers/mockS3Storage.js";
 
 const PDF_BYTES = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a]);
@@ -113,13 +119,16 @@ function makeEvent(params: {
 
 describe("Unified REST Router Entrypoint Integration", () => {
   let storage: MockS3StorageProvider;
+  let razorpayHarness: InMemoryRazorpayTestHarness;
   let unifiedHandler: ReturnType<typeof createRestRouterHandler>;
   let appointmentId: string;
   let epoch: number;
+  const rzpKeySecret = "rzp_test_key_secret_unified_0123456789";
 
   beforeEach(async () => {
     const db = new InMemoryDynamoDbAdapter();
     storage = new MockS3StorageProvider();
+    razorpayHarness = new InMemoryRazorpayTestHarness();
     const emailProvider = new InMemoryEmailProvider();
     const cognito = new LocalCognitoTestHarness({
       emailProvider,
@@ -132,8 +141,18 @@ describe("Unified REST Router Entrypoint Integration", () => {
     const reports = new ReportRepository(db);
     const audit = new AuditRepository(db);
     const prescriptions = new PrescriptionRepository(db, audit);
+    const payments = new PaymentRepository(db, audit);
     const idempotency = new IdempotencyService(db);
     const rateLimiter = new RateLimiter(db);
+
+    const secretsLoader = createSecretsLoader({
+      config: loadBackendConfig({
+        NODE_ENV: "test",
+        RAZORPAY_KEY_ID: razorpayHarness.keyId,
+        RAZORPAY_KEY_SECRET: rzpKeySecret,
+        RAZORPAY_WEBHOOK_SECRET: "whsec_unified_router_0123456789",
+      }),
+    });
 
     epoch = Math.floor(new Date("2026-12-10T09:00:00Z").getTime() / 1000);
     const nowDate = new Date(epoch * 1000);
@@ -183,6 +202,17 @@ describe("Unified REST Router Entrypoint Integration", () => {
       rateLimiter,
       nowSeconds,
     });
+    const paymentService = new PaymentService({
+      payments,
+      appointments,
+      doctorService,
+      audits: audit,
+      idempotency,
+      razorpay: razorpayHarness,
+      secretsLoader,
+      rateLimiter,
+      nowSeconds,
+    });
 
     await users.createUserProfile({
       userId: patientCaller.userId,
@@ -220,6 +250,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       appointmentService,
       reportService,
       prescriptionService,
+      paymentService,
       jwtVerifier: testJwtVerifier,
       corsOrigin: "http://localhost:3000",
     });
@@ -430,5 +461,78 @@ describe("Unified REST Router Entrypoint Integration", () => {
         )
       ).statusCode
     ).toBe(200);
+
+    // Mounted Increment 8 payment routes
+    const orderRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/payments/order`,
+        caller: patientCaller,
+      })
+    );
+    expect(orderRes.statusCode).toBe(201);
+    const { checkout } = JSON.parse(orderRes.body) as {
+      checkout: { orderId: string; amountPaise: number };
+    };
+    razorpayHarness.seedPayment({
+      id: "pay_Unified001",
+      entity: "payment",
+      amount: checkout.amountPaise,
+      currency: "INR",
+      status: "captured",
+      order_id: checkout.orderId,
+    });
+
+    const verifyRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/payments/verify`,
+        caller: patientCaller,
+        body: {
+          razorpay_order_id: checkout.orderId,
+          razorpay_payment_id: "pay_Unified001",
+          razorpay_signature: computeCheckoutSignature({
+            orderId: checkout.orderId,
+            paymentId: "pay_Unified001",
+            keySecret: rzpKeySecret,
+          }),
+        },
+      })
+    );
+    expect(verifyRes.statusCode).toBe(200);
+
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: `/appointments/${appointmentId}/payments`,
+            caller: patientCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
+
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: "/admin/payments",
+            caller: adminCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
+
+    const refundRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/payments/refund`,
+        caller: adminCaller,
+        body: { reason: "Unified router test full refund" },
+      })
+    );
+    expect(refundRes.statusCode).toBe(200);
   });
 });

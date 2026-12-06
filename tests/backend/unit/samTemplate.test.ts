@@ -140,5 +140,40 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     expect(cleanupDeleteStatements[0]?.Resource).toEqual({
       "Fn::Sub": "${MedicalReportsBucket.Arn}/staging/*",
     });
+
+    const recoveryFn = template.Resources.PaymentRecoveryFunction;
+    expect(recoveryFn?.Type).toBe("AWS::Serverless::Function");
+    const recoveryProps = recoveryFn?.Properties as {
+      Handler: string;
+      Timeout: number;
+      ReservedConcurrentExecutions: number;
+      KmsKeyArn: unknown;
+      Environment: { Variables: Record<string, unknown> };
+      Events: Record<string, { Type: string; Properties: { Schedule: string; Enabled: boolean } }>;
+      Policies: Array<{ Statement?: Array<{ Action: string[]; Resource: unknown }> }>;
+    };
+    expect(recoveryProps.Handler).toBe("handlers/paymentRecovery.handler");
+    expect(recoveryProps.Timeout).toBe(30);
+    expect(recoveryProps.ReservedConcurrentExecutions).toBe(1);
+    expect(recoveryProps.KmsKeyArn).toBeDefined();
+    expect(recoveryProps.Events.RecoverySchedule?.Type).toBe("Schedule");
+    expect(recoveryProps.Events.RecoverySchedule?.Properties.Schedule).toBe("rate(5 minutes)");
+    expect(recoveryProps.Events.RecoverySchedule?.Properties.Enabled).toBe(true);
+    expect(recoveryProps.Environment.Variables).not.toHaveProperty("RAZORPAY_KEY_SECRET");
+    expect(recoveryProps.Environment.Variables).not.toHaveProperty("RAZORPAY_WEBHOOK_SECRET");
+
+    const recoveryStatements = recoveryProps.Policies.flatMap((p) => p.Statement ?? []);
+    const recoveryActions = recoveryStatements.flatMap((s) => s.Action);
+    expect(recoveryActions).toContain("secretsmanager:GetSecretValue");
+    expect(recoveryActions).toContain("kms:Decrypt");
+    expect(recoveryActions.some((a) => a.startsWith("s3:"))).toBe(false);
+    expect(recoveryActions.some((a) => a.startsWith("cognito-idp:"))).toBe(false);
+
+    expect(template.Resources.PaymentRecoveryLogGroup?.Type).toBe("AWS::Logs::LogGroup");
+    expect(template.Resources.PaymentRecoveryDeadLetterMetricFilter?.Type).toBe(
+      "AWS::Logs::MetricFilter"
+    );
+    expect(template.Resources.PaymentRecoveryErrorAlarm?.Type).toBe("AWS::CloudWatch::Alarm");
+    expect(template.Resources.PaymentRecoveryDeadLetterAlarm?.Type).toBe("AWS::CloudWatch::Alarm");
   });
 });
