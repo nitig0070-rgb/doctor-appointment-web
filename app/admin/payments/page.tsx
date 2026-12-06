@@ -7,6 +7,7 @@ import { DataState } from "../../../components/ui/DataState";
 import { PaginationControls } from "../../../components/ui/PaginationControls";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAdminApi } from "../../../features/admin/services/adminApi";
+import { useRealtimeEntityRefresh } from "../../../features/notifications/hooks/useNotifications";
 import type { PaymentAttemptView, RefundView } from "../../../lib/types/api";
 import { formatInrFromPaise } from "../../../lib/validation/clinic";
 
@@ -87,6 +88,13 @@ function AdminPaymentsContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadPayments]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["PAYMENT"],
+    onRefresh: () => {
+      void loadPayments();
+    },
+  });
 
   function handleFilterSubmit(e: FormEvent) {
     e.preventDefault();

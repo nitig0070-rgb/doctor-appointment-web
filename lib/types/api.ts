@@ -517,3 +517,44 @@ export interface WsTicketResponse {
   expiresInSeconds: number;
   wsEndpoint: string;
 }
+
+export type WsConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "fallback_polling";
+
+export interface WsEntityEvent {
+  entityType: "APPOINTMENT" | "REPORT" | "PRESCRIPTION" | "PAYMENT" | "DOCTOR";
+  entityId: string;
+  appointmentId?: string;
+  appointmentStatus?: AppointmentStatus;
+  paymentStatus?: PaymentStatus;
+  prescriptionVersion?: number;
+}
+
+export interface WsNotificationCreatedFrame {
+  type: "notification.created";
+  notification: SanitizedNotificationView;
+  unreadCount: number;
+  entityEvent: WsEntityEvent;
+  serverTime: string;
+}
+
+export interface WsEntityUpdatedFrame {
+  type: "entity.updated";
+  eventType: string;
+  entityEvent: WsEntityEvent;
+  serverTime: string;
+}
+
+export interface WsPongFrame {
+  type: "pong";
+  serverTime: string;
+}
+
+export type WsInboundFrame =
+  | WsNotificationCreatedFrame
+  | WsEntityUpdatedFrame
+  | WsPongFrame;

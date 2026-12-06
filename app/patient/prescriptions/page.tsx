@@ -6,6 +6,7 @@ import { AppShell } from "../../../components/layout/AppShell";
 import { RoleGuard } from "../../../components/layout/RoleGuard";
 import { DataState } from "../../../components/ui/DataState";
 import { PaginationControls } from "../../../components/ui/PaginationControls";
+import { useRealtimeEntityRefresh } from "../../../features/notifications/hooks/useNotifications";
 import { createPrescriptionsApi } from "../../../features/prescriptions/services/prescriptionsApi";
 import type { PrescriptionView } from "../../../lib/types/api";
 
@@ -44,6 +45,13 @@ function PatientPrescriptionsContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [load]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["PRESCRIPTION"],
+    onRefresh: () => {
+      void load();
+    },
+  });
 
   return (
     <AppShell

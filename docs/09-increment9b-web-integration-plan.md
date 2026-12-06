@@ -3,8 +3,9 @@
 **Status:**
 - **Stage W0 (Backend Admin APIs):** Completed & committed (`8b0787c`)
 - **Stage W1 (Web Auth & Typed API Client + Turbopack Build Fix):** Completed & committed (`8a962f2`)
-- **Stage W2 (Web Role-Based UI Integration):** Implemented locally (W2.1–W2.5 + W2 unit/static tests) — Pending Final Review & Commit
-- **Stages W3–W4:** WebSocket Realtime & Web Vitest/RTL Suite Pending Subsequent Stages
+- **Stage W2 (Web Role-Based UI Integration):** Completed & committed (`da97063`)
+- **Stage W3 (Real-Time WebSockets & Live Updates):** Implemented locally (RealtimeWsClient, ticket exchange, reconnect/delta recovery, 25s visibility fallback, live portal updates + W3 unit tests) — Pending Review & Commit
+- **Stage W4 (Web Vitest/RTL Component Suite & E2E):** Pending Next Stage
 
 **Repository:** `doctor-appointment-web` (`Next.js 16.5.0` App Router + `React 19.3.1` + `TypeScript ^5` + `Tailwind 4.3.3`)
 **Execution Order:** Complete **W2 -> W3 -> W4** cleanly in `doctor-appointment-web` before starting Mobile (`M1 -> M4`).

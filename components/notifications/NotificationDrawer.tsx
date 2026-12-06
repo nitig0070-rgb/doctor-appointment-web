@@ -2,6 +2,15 @@
 
 import Link from "next/link";
 import { useNotifications } from "../../features/notifications/hooks/useNotifications";
+import type { WsConnectionState } from "../../lib/types/api";
+
+const CONNECTION_TEXT: Record<WsConnectionState, string> = {
+  connected: "Real-time WebSocket live",
+  connecting: "Connecting real-time stream...",
+  reconnecting: "Reconnecting stream (25s fallback active)",
+  fallback_polling: "Fallback polling every 25s while active",
+  disconnected: "Disconnected",
+};
 
 export function NotificationDrawer() {
   const {
@@ -11,6 +20,7 @@ export function NotificationDrawer() {
     mutating,
     error,
     drawerOpen,
+    connectionState,
     setDrawerOpen,
     refreshNotifications,
     toggleRead,
@@ -31,7 +41,9 @@ export function NotificationDrawer() {
           <h2 className="text-sm font-semibold text-slate-900">
             Notifications ({unreadCount} unread)
           </h2>
-          <p className="text-[11px] text-slate-500">REST sync (real-time push arrives in W3)</p>
+          <p className="text-[11px] text-slate-500">
+            {CONNECTION_TEXT[connectionState]}
+          </p>
         </div>
         <button
           type="button"

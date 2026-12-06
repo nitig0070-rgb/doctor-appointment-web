@@ -8,6 +8,7 @@ import { DataState } from "../../../components/ui/DataState";
 import { PaginationControls } from "../../../components/ui/PaginationControls";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAppointmentsApi } from "../../../features/appointments/services/appointmentsApi";
+import { useRealtimeEntityRefresh } from "../../../features/notifications/hooks/useNotifications";
 import type { AppointmentStatus, AppointmentView } from "../../../lib/types/api";
 
 const STATUS_OPTIONS: Array<AppointmentStatus | ""> = [
@@ -69,6 +70,13 @@ function PatientAppointmentsContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadList]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["APPOINTMENT", "PAYMENT"],
+    onRefresh: () => {
+      void loadList();
+    },
+  });
 
   const handleCancel = async (appt: AppointmentView) => {
     setError(null);

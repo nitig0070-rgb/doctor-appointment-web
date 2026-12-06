@@ -8,7 +8,10 @@ import { DataState } from "../../../components/ui/DataState";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAppointmentsApi } from "../../../features/appointments/services/appointmentsApi";
 import { useAuth } from "../../../features/auth/hooks/useAuth";
-import { useNotifications } from "../../../features/notifications/hooks/useNotifications";
+import {
+  useNotifications,
+  useRealtimeEntityRefresh,
+} from "../../../features/notifications/hooks/useNotifications";
 import type { AppointmentView } from "../../../lib/types/api";
 
 function DoctorDashboardContent() {
@@ -43,6 +46,13 @@ function DoctorDashboardContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadSummary]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["APPOINTMENT", "PAYMENT", "REPORT"],
+    onRefresh: () => {
+      void loadSummary();
+    },
+  });
 
   async function handleQuickTransition(
     appointmentId: string,

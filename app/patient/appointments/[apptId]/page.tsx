@@ -8,6 +8,7 @@ import { DataState } from "../../../../components/ui/DataState";
 import { StatusBadge } from "../../../../components/ui/StatusBadge";
 import { createAppointmentsApi } from "../../../../features/appointments/services/appointmentsApi";
 import { useAuth } from "../../../../features/auth/hooks/useAuth";
+import { useRealtimeEntityRefresh } from "../../../../features/notifications/hooks/useNotifications";
 import {
   createPaymentsApi,
   loadRazorpayCheckoutScript,
@@ -85,6 +86,13 @@ function PatientAppointmentDetailContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadAll]);
+
+  useRealtimeEntityRefresh({
+    appointmentId: apptId,
+    onRefresh: () => {
+      void loadAll();
+    },
+  });
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

@@ -8,6 +8,7 @@ import { PaginationControls } from "../../../components/ui/PaginationControls";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAdminApi } from "../../../features/admin/services/adminApi";
 import { createAppointmentsApi } from "../../../features/appointments/services/appointmentsApi";
+import { useRealtimeEntityRefresh } from "../../../features/notifications/hooks/useNotifications";
 import { createPaymentsApi } from "../../../features/payments/services/paymentsApi";
 import type {
   AppointmentPaymentsResponse,
@@ -87,6 +88,13 @@ function AdminAppointmentsContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadAppointments]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["APPOINTMENT", "PAYMENT"],
+    onRefresh: () => {
+      void loadAppointments();
+    },
+  });
 
   function handleFilterSubmit(e: FormEvent) {
     e.preventDefault();

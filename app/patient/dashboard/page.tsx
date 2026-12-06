@@ -8,7 +8,10 @@ import { DataState } from "../../../components/ui/DataState";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAppointmentsApi } from "../../../features/appointments/services/appointmentsApi";
 import { useAuth } from "../../../features/auth/hooks/useAuth";
-import { useNotifications } from "../../../features/notifications/hooks/useNotifications";
+import {
+  useNotifications,
+  useRealtimeEntityRefresh,
+} from "../../../features/notifications/hooks/useNotifications";
 import type { AppointmentView } from "../../../lib/types/api";
 
 function PatientDashboardContent() {
@@ -39,6 +42,13 @@ function PatientDashboardContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadSummary]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["APPOINTMENT", "PAYMENT", "PRESCRIPTION", "REPORT"],
+    onRefresh: () => {
+      void loadSummary();
+    },
+  });
 
   const pendingCount = appointments.filter((a) => a.status === "PENDING").length;
   const confirmedCount = appointments.filter((a) => a.status === "CONFIRMED").length;

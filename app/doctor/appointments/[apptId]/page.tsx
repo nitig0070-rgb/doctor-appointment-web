@@ -7,6 +7,7 @@ import { RoleGuard } from "../../../../components/layout/RoleGuard";
 import { DataState } from "../../../../components/ui/DataState";
 import { StatusBadge } from "../../../../components/ui/StatusBadge";
 import { createAppointmentsApi } from "../../../../features/appointments/services/appointmentsApi";
+import { useRealtimeEntityRefresh } from "../../../../features/notifications/hooks/useNotifications";
 import { createPrescriptionsApi } from "../../../../features/prescriptions/services/prescriptionsApi";
 import { createReportsApi } from "../../../../features/reports/services/reportsApi";
 import type {
@@ -108,6 +109,15 @@ function DoctorAppointmentWorkspaceContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadWorkspace]);
+
+  useRealtimeEntityRefresh({
+    appointmentId: apptId,
+    onRefresh: () => {
+      if (!editorMode) {
+        void loadWorkspace();
+      }
+    },
+  });
 
   async function handleStatusTransition(
     target: "CONFIRMED" | "REJECTED" | "COMPLETED"

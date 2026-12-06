@@ -8,6 +8,7 @@ import { DataState } from "../../../components/ui/DataState";
 import { PaginationControls } from "../../../components/ui/PaginationControls";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAppointmentsApi } from "../../../features/appointments/services/appointmentsApi";
+import { useRealtimeEntityRefresh } from "../../../features/notifications/hooks/useNotifications";
 import type { AppointmentStatus, AppointmentView } from "../../../lib/types/api";
 
 function DoctorAppointmentsContent() {
@@ -70,6 +71,13 @@ function DoctorAppointmentsContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [fetchAppointments]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["APPOINTMENT", "PAYMENT", "REPORT"],
+    onRefresh: () => {
+      void fetchAppointments();
+    },
+  });
 
   function handleFilterSubmit(e: FormEvent) {
     e.preventDefault();

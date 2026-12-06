@@ -6,12 +6,24 @@ import { RoleGuard } from "../../components/layout/RoleGuard";
 import { DataState } from "../../components/ui/DataState";
 import { PaginationControls } from "../../components/ui/PaginationControls";
 import { StatusBadge } from "../../components/ui/StatusBadge";
-import { useNotifications } from "../../features/notifications/hooks/useNotifications";
+import {
+  useNotifications,
+  useRealtimeEntityRefresh,
+} from "../../features/notifications/hooks/useNotifications";
 import { createNotificationsApi } from "../../features/notifications/services/notificationsApi";
 import type {
   NotificationCategory,
   SanitizedNotificationView,
+  WsConnectionState,
 } from "../../lib/types/api";
+
+const CONNECTION_LABELS: Record<WsConnectionState, string> = {
+  connected: "Live WebSocket",
+  connecting: "Connecting...",
+  reconnecting: "Reconnecting (25s fallback)",
+  fallback_polling: "Polling fallback (25s)",
+  disconnected: "Offline",
+};
 
 const CATEGORIES: Array<NotificationCategory | ""> = [
   "",
@@ -24,8 +36,14 @@ const CATEGORIES: Array<NotificationCategory | ""> = [
 
 function NotificationsCenterContent() {
   const api = useMemo(() => createNotificationsApi(), []);
-  const { unreadCount, refreshNotifications, toggleRead, markAllRead, mutating } =
-    useNotifications();
+  const {
+    unreadCount,
+    connectionState,
+    refreshNotifications,
+    toggleRead,
+    markAllRead,
+    mutating,
+  } = useNotifications();
 
   const [items, setItems] = useState<SanitizedNotificationView[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
@@ -74,6 +92,12 @@ function NotificationsCenterContent() {
     return () => clearTimeout(id);
   }, [loadPage]);
 
+  useRealtimeEntityRefresh({
+    onRefresh: () => {
+      void loadPage();
+    },
+  });
+
   const handleToggle = async (item: SanitizedNotificationView) => {
     await toggleRead(item);
     setItems((prev) =>
@@ -93,7 +117,7 @@ function NotificationsCenterContent() {
   return (
     <AppShell
       title="Notification Center"
-      subtitle={`Manage your alerts and read status (${unreadCount} unread)`}
+      subtitle={`Manage your alerts and read status (${unreadCount} unread · ${CONNECTION_LABELS[connectionState]})`}
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
         <div className="flex flex-wrap items-center gap-3">

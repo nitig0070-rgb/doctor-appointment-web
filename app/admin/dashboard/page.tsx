@@ -7,7 +7,10 @@ import { RoleGuard } from "../../../components/layout/RoleGuard";
 import { DataState } from "../../../components/ui/DataState";
 import { AdminCharts } from "../../../features/admin/components/AdminCharts";
 import { createAdminApi } from "../../../features/admin/services/adminApi";
-import { useNotifications } from "../../../features/notifications/hooks/useNotifications";
+import {
+  useNotifications,
+  useRealtimeEntityRefresh,
+} from "../../../features/notifications/hooks/useNotifications";
 import type { AdminDashboardChartsResponse } from "../../../lib/types/api";
 
 const RANGE_OPTIONS = [7, 14, 30, 90] as const;
@@ -49,6 +52,13 @@ function AdminDashboardContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [days, loadCharts]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["APPOINTMENT", "PAYMENT", "DOCTOR"],
+    onRefresh: () => {
+      void loadCharts(days);
+    },
+  });
 
   return (
     <AppShell

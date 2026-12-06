@@ -7,6 +7,7 @@ import { DataState } from "../../../components/ui/DataState";
 import { PaginationControls } from "../../../components/ui/PaginationControls";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { createAdminApi } from "../../../features/admin/services/adminApi";
+import { useRealtimeEntityRefresh } from "../../../features/notifications/hooks/useNotifications";
 import type {
   DoctorApprovalStatus,
   DoctorProfileView,
@@ -81,6 +82,13 @@ function AdminDoctorsContent() {
     }, 0);
     return () => clearTimeout(id);
   }, [loadDoctors]);
+
+  useRealtimeEntityRefresh({
+    entityTypes: ["DOCTOR"],
+    onRefresh: () => {
+      void loadDoctors();
+    },
+  });
 
   function handleFilterSubmit(e: FormEvent) {
     e.preventDefault();
