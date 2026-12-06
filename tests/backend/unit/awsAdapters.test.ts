@@ -52,6 +52,14 @@ describe("AwsDynamoDbAdapter command delegation", () => {
 
     sendMock.mockResolvedValueOnce({});
     await adapter.transactWrite([
+      {
+        conditionCheck: {
+          key: { PK: "APPT#1", SK: "META" },
+          conditionExpression: "#st = :confirmed",
+          expressionAttributeNames: { "#st": "status" },
+          expressionAttributeValues: { ":confirmed": "CONFIRMED" },
+        },
+      },
       { put: { item: { PK: "A#1", SK: "META" } } },
       {
         update: {
@@ -61,9 +69,46 @@ describe("AwsDynamoDbAdapter command delegation", () => {
           expressionAttributeValues: { ":b": true },
         },
       },
+      {
+        delete: {
+          key: { PK: "DEL#1", SK: "META" },
+          conditionExpression: "attribute_exists(PK)",
+        },
+      },
     ]);
 
-    expect(sendMock).toHaveBeenCalledTimes(7);
+    const txErr = Object.assign(new Error("Transaction cancelled"), {
+      name: "TransactionCanceledException",
+      CancellationReasons: [{ Code: "ConditionalCheckFailed" }, {}],
+    });
+    sendMock.mockRejectedValueOnce(txErr);
+    await expect(
+      adapter.transactWrite([
+        {
+          conditionCheck: {
+            key: { PK: "APPT#1", SK: "META" },
+            conditionExpression: "#st = :confirmed",
+            expressionAttributeNames: { "#st": "status" },
+            expressionAttributeValues: { ":confirmed": "CONFIRMED" },
+          },
+        },
+        { put: { item: { PK: "A#2", SK: "META" } } },
+      ])
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "CONFLICT",
+      details: { cancellationReasons: ["ConditionalCheckFailed", "None"] },
+    });
+
+    const otherTxErr = Object.assign(new Error("ProvisionedThroughputExceeded"), {
+      name: "ProvisionedThroughputExceededException",
+    });
+    sendMock.mockRejectedValueOnce(otherTxErr);
+    await expect(
+      adapter.transactWrite([{ put: { item: { PK: "A#3", SK: "META" } } }])
+    ).rejects.toThrow("ProvisionedThroughputExceeded");
+
+    expect(sendMock).toHaveBeenCalledTimes(9);
   });
 
   it("constructs default AWS DocumentClient cleanly with optional local endpoint", () => {

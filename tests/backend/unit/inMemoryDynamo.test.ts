@@ -198,4 +198,77 @@ describe("InMemoryDynamoDbAdapter semantics", () => {
       await db.get({ PK: "REPORT_CLEANUP#PENDING", SK: "TASK#001796893500#r1" })
     ).toBeNull();
   });
+
+  it("supports ConditionCheck in transactWrite, rejects duplicate keys with ConditionCheck, and rolls back on failure", async () => {
+    const db = new InMemoryDynamoDbAdapter();
+    await db.put({ item: { PK: "APPT#10", SK: "META", status: "CONFIRMED" } });
+
+    // Combining conditionCheck + update on the same (PK, SK) must fail with 400 ValidationException
+    await expect(
+      db.transactWrite([
+        {
+          conditionCheck: {
+            key: { PK: "APPT#10", SK: "META" },
+            conditionExpression: "#st = :confirmed",
+            expressionAttributeNames: { "#st": "status" },
+            expressionAttributeValues: { ":confirmed": "CONFIRMED" },
+          },
+        },
+        {
+          update: {
+            key: { PK: "APPT#10", SK: "META" },
+            updateExpression: "SET #n = :n",
+            expressionAttributeNames: { "#n": "note" },
+            expressionAttributeValues: { ":n": "same-item" },
+          },
+        },
+      ])
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    // Valid distinct-key transaction with passing ConditionCheck commits cleanly
+    await expect(
+      db.transactWrite([
+        {
+          conditionCheck: {
+            key: { PK: "APPT#10", SK: "META" },
+            conditionExpression: "#st = :confirmed",
+            expressionAttributeNames: { "#st": "status" },
+            expressionAttributeValues: { ":confirmed": "CONFIRMED" },
+          },
+        },
+        {
+          put: {
+            item: { PK: "APPT_RX_LOCK#10", SK: "META", active: true },
+            conditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)",
+          },
+        },
+      ])
+    ).resolves.toBeUndefined();
+
+    // Failing ConditionCheck emits exact CancellationReasons and rolls back sibling puts
+    try {
+      await db.transactWrite([
+        {
+          conditionCheck: {
+            key: { PK: "APPT#10", SK: "META" },
+            conditionExpression: "#st = :cancelled",
+            expressionAttributeNames: { "#st": "status" },
+            expressionAttributeValues: { ":cancelled": "CANCELLED" },
+          },
+        },
+        {
+          put: {
+            item: { PK: "APPT#10", SK: "SHOULD_ROLLBACK" },
+          },
+        },
+      ]);
+      expect.fail("Expected TransactionCanceledException");
+    } catch (err) {
+      expect(err).toMatchObject({
+        statusCode: 409,
+        details: { cancellationReasons: ["ConditionalCheckFailed", "None"] },
+      });
+    }
+    expect(await db.get({ PK: "APPT#10", SK: "SHOULD_ROLLBACK" })).toBeNull();
+  });
 });

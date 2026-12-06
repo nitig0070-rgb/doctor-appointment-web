@@ -342,7 +342,9 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
           ? makeKey(op.put.item.PK, op.put.item.SK)
           : "update" in op
           ? makeKey(op.update.key.PK, op.update.key.SK)
-          : makeKey(op.delete.key.PK, op.delete.key.SK);
+          : "delete" in op
+          ? makeKey(op.delete.key.PK, op.delete.key.SK)
+          : makeKey(op.conditionCheck.key.PK, op.conditionCheck.key.SK);
       if (seenKeys.has(keyStr)) {
         throw new AppError(
           400,
@@ -401,6 +403,22 @@ export class InMemoryDynamoDbAdapter implements DynamoDbAdapter {
               op.update.expressionAttributeValues
             )
           );
+        }
+      } else if ("conditionCheck" in op) {
+        const k = makeKey(op.conditionCheck.key.PK, op.conditionCheck.key.SK);
+        const existing = staged.get(k);
+        if (
+          !checkCondition(
+            existing,
+            op.conditionCheck.conditionExpression,
+            op.conditionCheck.expressionAttributeNames,
+            op.conditionCheck.expressionAttributeValues
+          )
+        ) {
+          cancellationReasons.push("ConditionalCheckFailed");
+          failed = true;
+        } else {
+          cancellationReasons.push("None");
         }
       } else {
         const k = makeKey(op.delete.key.PK, op.delete.key.SK);

@@ -7,11 +7,13 @@ import { AppointmentRepository } from "../../../backend/src/repositories/appoint
 import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
 import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
 import { IdempotencyService } from "../../../backend/src/repositories/idempotencyRepository.js";
+import { PrescriptionRepository } from "../../../backend/src/repositories/prescriptionRepository.js";
 import { ReportRepository } from "../../../backend/src/repositories/reportRepository.js";
 import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
 import { AppointmentService } from "../../../backend/src/services/appointmentService.js";
 import { AuthService } from "../../../backend/src/services/authService.js";
 import { DoctorService } from "../../../backend/src/services/doctorService.js";
+import { PrescriptionService } from "../../../backend/src/services/prescriptionService.js";
 import { ReportService } from "../../../backend/src/services/reportService.js";
 import type { AuthenticatedUser } from "../../../backend/src/types/common.js";
 import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
@@ -113,6 +115,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
   let storage: MockS3StorageProvider;
   let unifiedHandler: ReturnType<typeof createRestRouterHandler>;
   let appointmentId: string;
+  let epoch: number;
 
   beforeEach(async () => {
     const db = new InMemoryDynamoDbAdapter();
@@ -128,10 +131,11 @@ describe("Unified REST Router Entrypoint Integration", () => {
     const appointments = new AppointmentRepository(db, doctors);
     const reports = new ReportRepository(db);
     const audit = new AuditRepository(db);
+    const prescriptions = new PrescriptionRepository(db, audit);
     const idempotency = new IdempotencyService(db);
     const rateLimiter = new RateLimiter(db);
 
-    const epoch = Math.floor(new Date("2026-12-10T09:00:00Z").getTime() / 1000);
+    epoch = Math.floor(new Date("2026-12-10T09:00:00Z").getTime() / 1000);
     const nowDate = new Date(epoch * 1000);
     const nowSeconds = () => epoch;
 
@@ -165,6 +169,17 @@ describe("Unified REST Router Entrypoint Integration", () => {
       doctorService,
       storage,
       audits: audit,
+      rateLimiter,
+      nowSeconds,
+    });
+    const prescriptionService = new PrescriptionService({
+      prescriptions,
+      appointments,
+      doctors,
+      doctorService,
+      reports,
+      audits: audit,
+      idempotency,
       rateLimiter,
       nowSeconds,
     });
@@ -204,6 +219,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       doctorService,
       appointmentService,
       reportService,
+      prescriptionService,
       jwtVerifier: testJwtVerifier,
       corsOrigin: "http://localhost:3000",
     });
@@ -337,5 +353,82 @@ describe("Unified REST Router Entrypoint Integration", () => {
     expect(JSON.parse(docDlRes.body).downloadUrl).toContain(
       `validated/reports/${appointmentId}/${reportId}.pdf`
     );
+
+    // 7. Advance clock to appointment day (2026-12-12 IST), confirm appointment, and exercise all prescription endpoints
+    epoch = Math.floor(new Date("2026-12-12T05:45:00Z").getTime() / 1000);
+    const confirmApptRes = await unifiedHandler(
+      makeEvent({
+        method: "PATCH",
+        path: `/appointments/${appointmentId}/status`,
+        caller: doctorCaller,
+        body: { status: "CONFIRMED" },
+      })
+    );
+    expect(confirmApptRes.statusCode).toBe(200);
+
+    const createRxRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/prescriptions`,
+        caller: doctorCaller,
+        body: {
+          medicines: [{ name: "Atorvastatin", dosage: "10 mg", frequency: "HS", duration: "30 days" }],
+          prescribedDate: "2026-12-12",
+          referencedReportIds: [reportId],
+        },
+      })
+    );
+    expect(createRxRes.statusCode).toBe(201);
+    const rxId = (JSON.parse(createRxRes.body) as { prescription: { prescriptionId: string } })
+      .prescription.prescriptionId;
+
+    const amendRxRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: `/appointments/${appointmentId}/prescriptions/${rxId}/amend`,
+        caller: doctorCaller,
+        body: {
+          expectedVersion: 1,
+          amendmentReason: "Adjust after lab review",
+          medicines: [{ name: "Atorvastatin", dosage: "20 mg", frequency: "HS", duration: "30 days" }],
+          prescribedDate: "2026-12-12",
+        },
+      })
+    );
+    expect(amendRxRes.statusCode).toBe(200);
+
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: `/appointments/${appointmentId}/prescriptions/${rxId}`,
+            caller: patientCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
+
+    const adminRxVersions = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: `/appointments/${appointmentId}/prescriptions/${rxId}/versions`,
+        caller: adminCaller,
+      })
+    );
+    expect(adminRxVersions.statusCode).toBe(200);
+    expect(adminRxVersions.body).not.toContain("Atorvastatin");
+
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: "/prescriptions",
+            caller: patientCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
   });
 });
