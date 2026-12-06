@@ -334,6 +334,229 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
       apiEvent("GET", "/me", undefined, { Authorization: "Bearer doc-pending-atk" })
     );
     expect(docMe.statusCode).toBe(403);
+    expect(JSON.parse(docMe.body).error.details).toEqual({
+      reason: "DOCTOR_PENDING_APPROVAL",
+      approvalStatus: "PENDING_APPROVAL",
+    });
+  });
+
+  it("handles pending, suspended, and approved doctor contracts across otp/request, otp/verify, and /me", async () => {
+    await users.createUserProfile({
+      userId: "sub-doc-pending",
+      name: "Dr. Pending Verify",
+      email: "docp2@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "PENDING_APPROVAL",
+      doctorId: "doc-p2",
+    });
+    cognito.seedConfirmedUser({
+      sub: "sub-doc-pending",
+      email: "docp2@example.com",
+      name: "Dr. Pending Verify",
+      groups: ["DOCTOR"],
+      doctorId: "doc-p2",
+    });
+    cognito.tokens.set("tok-doc-pending", {
+      sub: "sub-doc-pending",
+      email: "docp2@example.com",
+      groups: ["DOCTOR"],
+      doctorId: "doc-p2",
+    });
+
+    await users.createUserProfile({
+      userId: "sub-doc-suspended",
+      name: "Dr. Suspended",
+      email: "docsusp@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "SUSPENDED",
+      doctorId: "doc-s1",
+    });
+    cognito.seedConfirmedUser({
+      sub: "sub-doc-suspended",
+      email: "docsusp@example.com",
+      name: "Dr. Suspended",
+      groups: ["DOCTOR"],
+      doctorId: "doc-s1",
+    });
+    cognito.tokens.set("tok-doc-suspended", {
+      sub: "sub-doc-suspended",
+      email: "docsusp@example.com",
+      groups: ["DOCTOR"],
+      doctorId: "doc-s1",
+    });
+
+    await users.createUserProfile({
+      userId: "sub-doc-approved",
+      name: "Dr. Approved",
+      email: "docapp@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "APPROVED",
+      doctorId: "doc-a1",
+    });
+    cognito.seedConfirmedUser({
+      sub: "sub-doc-approved",
+      email: "docapp@example.com",
+      name: "Dr. Approved",
+      groups: ["DOCTOR"],
+      doctorId: "doc-a1",
+    });
+
+    // 1. /auth/otp/request stays identical (uniform 200, no OTP generated) for pending & suspended doctors
+    const pendingReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "docp2@example.com" })
+    );
+    const suspendedReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "docsusp@example.com" })
+    );
+    expect(pendingReq.statusCode).toBe(200);
+    expect(suspendedReq.statusCode).toBe(200);
+    const pendingReqBody = JSON.parse(pendingReq.body);
+    const suspendedReqBody = JSON.parse(suspendedReq.body);
+    expect(pendingReqBody.message).toBe(suspendedReqBody.message);
+    expect(pendingReqBody.expiresInSeconds).toBe(suspendedReqBody.expiresInSeconds);
+    expect(pendingReqBody.cooldownSeconds).toBe(suspendedReqBody.cooldownSeconds);
+    expect(await users.getOtpSession(pendingReqBody.challengeId)).toBeNull();
+    expect(await users.getOtpSession(suspendedReqBody.challengeId)).toBeNull();
+    expect(cognito.emailProvider.extractLatestOtp("docp2@example.com")).toBeUndefined();
+    expect(cognito.emailProvider.extractLatestOtp("docsusp@example.com")).toBeUndefined();
+
+    // 2. /me returns distinct structured 403 details for suspended vs pending doctors
+    const suspendedMe = await router(
+      apiEvent("GET", "/me", undefined, { Authorization: "Bearer tok-doc-suspended" })
+    );
+    expect(suspendedMe.statusCode).toBe(403);
+    expect(JSON.parse(suspendedMe.body).error).toMatchObject({
+      code: "FORBIDDEN",
+      message: "Account is suspended",
+      details: { reason: "ACCOUNT_SUSPENDED", approvalStatus: "SUSPENDED" },
+    });
+
+    const pendingMe = await router(
+      apiEvent("GET", "/me", undefined, { Authorization: "Bearer tok-doc-pending" })
+    );
+    expect(pendingMe.statusCode).toBe(403);
+    expect(JSON.parse(pendingMe.body).error).toMatchObject({
+      code: "FORBIDDEN",
+      message: "Doctor account requires Admin approval",
+      details: {
+        reason: "DOCTOR_PENDING_APPROVAL",
+        approvalStatus: "PENDING_APPROVAL",
+      },
+    });
+
+    // 3. Approved doctor can request OTP, transition to SUSPENDED/PENDING before verify returns 403 w/ structured details and zero tokens
+    const appOtpReq1 = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "docapp@example.com" })
+    );
+    expect(appOtpReq1.statusCode).toBe(200);
+    const chSusp = JSON.parse(appOtpReq1.body).challengeId as string;
+    const otpSusp = cognito.emailProvider.extractLatestOtp("docapp@example.com")!;
+
+    await db.update({
+      key: { PK: "USER#sub-doc-approved", SK: "PROFILE" },
+      updateExpression: "SET #ap = :susp",
+      expressionAttributeNames: { "#ap": "approvalStatus" },
+      expressionAttributeValues: { ":susp": "SUSPENDED" },
+    });
+
+    const verifySuspended = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId: chSusp,
+        email: "docapp@example.com",
+        otp: otpSusp,
+      })
+    );
+    expect(verifySuspended.statusCode).toBe(403);
+    expect(JSON.parse(verifySuspended.body).error).toMatchObject({
+      code: "FORBIDDEN",
+      message: "Account is suspended",
+      details: { reason: "ACCOUNT_SUSPENDED", approvalStatus: "SUSPENDED" },
+    });
+    expect(verifySuspended.body).not.toContain("accessToken");
+
+    // Re-approve, issue second OTP after cooldown, revert to PENDING_APPROVAL before verify
+    await db.update({
+      key: { PK: "USER#sub-doc-approved", SK: "PROFILE" },
+      updateExpression: "SET #ap = :app",
+      expressionAttributeNames: { "#ap": "approvalStatus" },
+      expressionAttributeValues: { ":app": "APPROVED" },
+    });
+    cognito.currentTimeEpoch += 65;
+    const appOtpReq2 = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "docapp@example.com" })
+    );
+    expect(appOtpReq2.statusCode).toBe(200);
+    const chPend = JSON.parse(appOtpReq2.body).challengeId as string;
+    const otpPend = cognito.emailProvider.extractLatestOtp("docapp@example.com")!;
+
+    await db.update({
+      key: { PK: "USER#sub-doc-approved", SK: "PROFILE" },
+      updateExpression: "SET #ap = :pend",
+      expressionAttributeNames: { "#ap": "approvalStatus" },
+      expressionAttributeValues: { ":pend": "PENDING_APPROVAL" },
+    });
+
+    const verifyPending = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId: chPend,
+        email: "docapp@example.com",
+        otp: otpPend,
+      })
+    );
+    expect(verifyPending.statusCode).toBe(403);
+    expect(JSON.parse(verifyPending.body).error).toMatchObject({
+      code: "FORBIDDEN",
+      message: "Doctor account requires Admin approval",
+      details: {
+        reason: "DOCTOR_PENDING_APPROVAL",
+        approvalStatus: "PENDING_APPROVAL",
+      },
+    });
+    expect(verifyPending.body).not.toContain("accessToken");
+
+    // 4. Approved doctor login & /me still succeed unchanged
+    await db.update({
+      key: { PK: "USER#sub-doc-approved", SK: "PROFILE" },
+      updateExpression: "SET #ap = :app",
+      expressionAttributeNames: { "#ap": "approvalStatus" },
+      expressionAttributeValues: { ":app": "APPROVED" },
+    });
+    cognito.currentTimeEpoch += 65;
+    const appOtpReq3 = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "docapp@example.com" })
+    );
+    const chOk = JSON.parse(appOtpReq3.body).challengeId as string;
+    const otpOk = cognito.emailProvider.extractLatestOtp("docapp@example.com")!;
+    const verifyOk = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId: chOk,
+        email: "docapp@example.com",
+        otp: otpOk,
+      })
+    );
+    expect(verifyOk.statusCode).toBe(200);
+    const appTokens = JSON.parse(verifyOk.body);
+    expect(appTokens.user.role).toBe("DOCTOR");
+    expect(appTokens.user.doctorId).toBe("doc-a1");
+
+    const approvedMe = await router(
+      apiEvent("GET", "/me", undefined, {
+        Authorization: `Bearer ${appTokens.accessToken}`,
+      })
+    );
+    expect(approvedMe.statusCode).toBe(200);
+    expect(JSON.parse(approvedMe.body)).toMatchObject({
+      userId: "sub-doc-approved",
+      role: "DOCTOR",
+      approvalStatus: "APPROVED",
+      doctorId: "doc-a1",
+    });
   });
 
   it("supports registration code resend with 60s cooldown", async () => {

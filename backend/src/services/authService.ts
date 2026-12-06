@@ -434,11 +434,17 @@ export class AuthService {
     if (!profile || profile.status !== "CONFIRMED") {
       throw new AppError(403, "FORBIDDEN", "Account is not confirmed");
     }
-    if (profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
-      throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval");
-    }
     if (profile.approvalStatus === "SUSPENDED") {
-      throw new AppError(403, "FORBIDDEN", "Account is suspended");
+      throw new AppError(403, "FORBIDDEN", "Account is suspended", {
+        reason: "ACCOUNT_SUSPENDED",
+        approvalStatus: "SUSPENDED",
+      });
+    }
+    if (profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
+      throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval", {
+        reason: "DOCTOR_PENDING_APPROVAL",
+        approvalStatus: "PENDING_APPROVAL",
+      });
     }
 
     await this.deps.audit.record({
@@ -502,11 +508,17 @@ export class AuthService {
     if (profile.status !== "CONFIRMED" || !profile.emailVerified) {
       throw new AppError(403, "FORBIDDEN", "Account email verification required");
     }
-    if (user.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
-      throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval");
-    }
     if (profile.approvalStatus === "SUSPENDED") {
-      throw new AppError(403, "FORBIDDEN", "Account is suspended");
+      throw new AppError(403, "FORBIDDEN", "Account is suspended", {
+        reason: "ACCOUNT_SUSPENDED",
+        approvalStatus: "SUSPENDED",
+      });
+    }
+    if (user.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
+      throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval", {
+        reason: "DOCTOR_PENDING_APPROVAL",
+        approvalStatus: "PENDING_APPROVAL",
+      });
     }
 
     return {

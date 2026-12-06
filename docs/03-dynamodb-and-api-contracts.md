@@ -88,8 +88,8 @@ Registration email verification and passwordless login OTP are strictly separate
 1. **Request Login OTP (`POST /auth/otp/request`):**
    - Body: `{ "email": "string" }`.
    - Enforces **60-second email resend cooldown** (`OTP_COOLDOWN#<emailHash>`) + IP/email rate limit (`429 TOO_MANY_REQUESTS` with `retryAfterSeconds`).
-   - Checks account state: if user does not exist OR `status === "UNCONFIRMED"`, **never** calls `InitiateAuth(CUSTOM_AUTH)` and returns the exact same uniform `200 OK` response shape (`challengeId`, `expiresInSeconds: 300`, `cooldownSeconds: 60`, generic message) to prevent user enumeration.
-   - For confirmed accounts (`ACTIVE` or approved `DOCTOR`), calls Cognito `InitiateAuth` (`AuthFlow: "CUSTOM_AUTH"`):
+   - Checks account state: if user does not exist, `status === "UNCONFIRMED"`, `approvalStatus === "SUSPENDED"`, or a `DOCTOR` is not `APPROVED`, **never** calls `InitiateAuth(CUSTOM_AUTH)` and returns the exact same uniform `200 OK` response shape (`challengeId`, `expiresInSeconds: 300`, `cooldownSeconds: 60`, generic message) to prevent user/status enumeration. Therefore, unauthenticated login requests cannot distinguish pending vs. suspended doctors.
+   - For confirmed, active accounts (`PATIENT`, `ADMIN`, or `APPROVED` `DOCTOR`), calls Cognito `InitiateAuth` (`AuthFlow: "CUSTOM_AUTH"`):
      - `DefineAuthChallenge`: allows up to **3** `CUSTOM_CHALLENGE` attempts; fails authentication after 3 failed attempts.
      - `CreateAuthChallenge`: generates CSPRNG 6-digit OTP (`crypto.randomInt`), stores `HMAC-SHA256(OTP_HMAC_SECRET, email:nonce:otp)` + 5-min expiry (`expiresAt`) + `nonce` in `privateChallengeParameters`, and sends HTML-escaped email via AWS SES (never logs or returns OTP/hash/secret).
    - Backend stores `OTP_SESSION#<challengeId>` in DynamoDB (`state: "ACTIVE"`, `attempts: 0`, `expiresAt`, `ttl`, `cognitoSession`) without exposing Cognito's raw session token to clients.
@@ -98,12 +98,12 @@ Registration email verification and passwordless login OTP are strictly separate
    - Atomically locks `OTP_SESSION#<challengeId>` via conditional DynamoDB update (`state = "ACTIVE" -> "VERIFYING"`, checking `attempts < 3` and `expiresAt > now`), preventing **OTP replay** and **concurrent verification races**.
    - Calls Cognito `RespondToAuthChallenge`:
      - `VerifyAuthChallengeResponse` checks `now <= expiresAt` and validates the HMAC digest using equal-length buffer verification (`crypto.timingSafeEqual`).
-     - On success: transitions `OTP_SESSION` to `CONSUMED` (single-use), checks approved server-side role state (`DOCTOR` requires `approvalStatus === "APPROVED"`), writes redacted audit entry, and returns `{ accessToken, idToken, refreshToken, expiresIn, user }`.
+     - On success: transitions `OTP_SESSION` to `CONSUMED` (single-use), checks suspended/approval state first (`403` `{ reason: "ACCOUNT_SUSPENDED", approvalStatus: "SUSPENDED" }` if `SUSPENDED`; `403` `{ reason: "DOCTOR_PENDING_APPROVAL", approvalStatus: "PENDING_APPROVAL" }` if non-approved `DOCTOR`), writes redacted audit entry, and returns `{ accessToken, idToken, refreshToken, expiresIn, user }`.
      - On invalid OTP: increments `attempts` (`>= 3` -> `LOCKED`, otherwise back to `ACTIVE`) and returns `401 UNAUTHORIZED` (`"Invalid or expired OTP"`).
 3. **Refresh Session (`POST /auth/refresh`):**
    - Body: `{ "refreshToken": "string" }` -> calls Cognito `InitiateAuth` (`REFRESH_TOKEN_AUTH`), returns fresh tokens or `401 UNAUTHORIZED` on invalid/revoked token.
 4. **Current Profile (`GET /me`):**
-   - Requires valid Cognito JWT (`Authorization: Bearer <accessToken>`). Resolves role strictly from verified `cognito:groups` + DynamoDB profile (`403` if `DOCTOR` is not `APPROVED`).
+   - Requires valid Cognito JWT (`Authorization: Bearer <accessToken>`). Resolves role strictly from verified `cognito:groups` + DynamoDB profile (`403` with `details: { reason: "ACCOUNT_SUSPENDED", approvalStatus: "SUSPENDED" }` if `SUSPENDED`, or `403` with `details: { reason: "DOCTOR_PENDING_APPROVAL", approvalStatus: "PENDING_APPROVAL" }` if `DOCTOR` is not `APPROVED`).
 
 ---
 
