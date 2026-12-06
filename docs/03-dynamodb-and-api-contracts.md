@@ -27,7 +27,12 @@ Table Name: `DoctorAppointmentTable` (`PAY_PER_REQUEST` on-demand billing — ze
 | **Prescription Lock** | `APPT_RX_LOCK#<apptId>` | `META` | — | — | — | — |
 | **Prescription (Head)** | `APPT#<apptId>` | `PRESCRIPTION#<rxId>` | `PATIENT_RX#<patientId>` | `DATE#<prescribedDate>#<rxId>` | `DOCTOR_RX#<doctorId>` | `DATE#<prescribedDate>#<rxId>` |
 | **Prescription Version** | `APPT#<apptId>` | `PRESCRIPTION_VER#<rxId>#<vPadded>` | — | — | — | — |
-| **Payment / Refund** | `APPT#<apptId>` | `PAYMENT#<paymentId>` | `PAYMENTS#ALL` | `CREATED#<createdAt>#<paymentId>` | `RAZORPAY#<razorpayOrderId>` | `META` |
+| **Canonical Payment Order** | `APPT#<apptId>` | `PAYMENT_ORDER` | `PAY_ORDER#RECOVERY` *(while `CREATING`)* | `LEASE#<leaseExp>#<apptId>` | `RAZORPAY#<razorpayOrderId>` | `ORDER` |
+| **Payment Attempt** | `APPT#<apptId>` | `PAYMENT#<createdAt>#<attemptId>` | `PAYMENTS#ALL` | `CREATED#<createdAt>#<attemptId>` | — | — |
+| **Payment Capture Replay Lock** | `RAZORPAY_PAY#<razorpayPaymentId>` | `META` | — | — | — | — |
+| **Payment Refund** | `APPT#<apptId>` | `REFUND#<refundId>` | `PAYMENTS#ALL` | `REFUND#<createdAt>#<refundId>` | `RAZORPAY_REFUND#<razorpayRefundId>` | `META` |
+| **Refund Recovery Task** | `PAYMENT_RECOVERY#REFUND` | `TASK#<leaseExp>#<apptId>#<refundId>` | — | — | — | — |
+| **Payment Webhook Inbox** | `PAYMENT_WEBHOOK#<eventId>` | `META` | `PAYMENT_WEBHOOK#PENDING` *(or `#DEAD_LETTER`)* | `NEXT#<nextRetryAt>#<eventId>` | — | — |
 | **In-App Notification** | `USER#<userId>` | `NOTIF#<createdAt>#<notifId>` | — | — | — | — |
 | **Audit Log** | `AUDIT#<YYYY-MM-DD>` | `TS#<createdAt>#<auditId>` | `AUDIT#ACTOR#<actorId>` | `TS#<createdAt>#<auditId>` | `AUDIT#ENTITY#<entityId>` | `TS#<createdAt>#<auditId>` |
 | **Admin Daily Chart Counter** | `STATS#DAILY` | `DATE#<YYYY-MM-DD>` | — | — | — | — |
@@ -143,10 +148,14 @@ Standard error envelope:
 | **Prescriptions** | `GET /appointments/:apptId/prescriptions/:prescriptionId` | Owning `PATIENT` / Assigned `DOCTOR` (Full) / `ADMIN` (Metadata) | Get canonical prescription head (clinical content redacted for `ADMIN`) |
 | **Prescriptions** | `GET /appointments/:apptId/prescriptions/:prescriptionId/versions` | Owning `PATIENT` / Assigned `DOCTOR` (Full) / `ADMIN` (Metadata) | Paginated immutable version history (`PRESCRIPTION_VER#`) |
 | **Prescriptions** | `GET /prescriptions?from=&to=&q=&cursor=&limit=` | `PATIENT` (`GSI1`) / Approved `DOCTOR` (`GSI2`) (`ADMIN` `403`) | Role-scoped paginated listing with mandatory base-table authorization check |
-| **Payments** | `POST /appointments/:apptId/payments/order` | `PATIENT` (owner) | Create Razorpay Test order |
-| **Payments** | `POST /appointments/:apptId/payments/verify` | `PATIENT` (owner) | Verify Razorpay HMAC signature server-side (`PAID`) |
-| **Payments** | `POST /appointments/:apptId/payments/fail` | `PATIENT` (owner) | Record failed payment state & notify |
-| **Payments** | `POST /appointments/:apptId/payments/refund` | `ADMIN` | Execute Razorpay Test refund server-side (`REFUNDED`) + audit log |
+| **Payments** | `POST /appointments/:apptId/payments/order` | `PATIENT` (owner) | Idempotently create/reuse canonical Razorpay Test order (`<= 40`-char receipt, immutable `amountPaise`) |
+| **Payments** | `POST /appointments/:apptId/payments/verify` | `PATIENT` (owner) | Verify Checkout HMAC-SHA256 + server `fetchPayment`, enforce `status === "captured"` before `PAID` |
+| **Payments** | `POST /appointments/:apptId/payments/fail` | `PATIENT` (owner) | Record non-authoritative client failure attempt (`409` if already `AUTHORIZED`/`PAID`/`REFUND*`) |
+| **Payments** | `POST /appointments/:apptId/payments/refund` | `ADMIN` only | Atomically reserve partial/full refund balance and execute Razorpay refund (`X-Refund-Idempotency`) |
+| **Payments** | `POST /appointments/:apptId/payments/refund/:refundId/reconcile` | `ADMIN` only | Reconcile uncertain/pending refund via Razorpay refund lookup or identical idempotency key |
+| **Payments** | `POST /payments/webhook` | Public (`X-Razorpay-Signature`) | Raw-byte HMAC verification (with rotated previous secret window), durable inbox before `2xx`, monotonic transitions |
+| **Payments** | `GET /appointments/:apptId/payments` | Owner / Assigned `DOCTOR` / `ADMIN` | Authoritative base-table appointment payment order, attempts, and refunds |
+| **Payments** | `GET /admin/payments` | `ADMIN` only (`403` else) | Paginated global `GSI1` payment attempts and refunds view (`PAYMENTS#ALL`) |
 | **Notifications** | `GET /notifications?cursor=&limit=` | Any authenticated | Caller's in-app notifications |
 | **Notifications** | `PATCH /notifications/:notifId/read` | Owner | Mark notification read |
 | **Admin** | `GET /admin/dashboard/charts?days=14` | `ADMIN` only (`403` else) | Daily appointment counts & status-wise counts |

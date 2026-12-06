@@ -10,8 +10,11 @@ export type AppointmentStatus =
 export type PaymentStatus =
   | "UNPAID"
   | "ORDER_CREATED"
+  | "AUTHORIZED"
   | "PAID"
   | "FAILED"
+  | "REFUND_PENDING"
+  | "PARTIALLY_REFUNDED"
   | "REFUNDED";
 
 export interface AuthenticatedUser {

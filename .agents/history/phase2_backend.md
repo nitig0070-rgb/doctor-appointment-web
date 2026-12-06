@@ -63,9 +63,30 @@
 
 ---
 
-## Increment 7 — Prescriptions Management (Implemented & Tested Locally — Pending Review)
+## Increment 7 — Prescriptions Management (Committed & Pushed)
+- **Commits Pushed to `origin/main` (`doctor-appointment-web`):**
+  1. `211736c` — `feat(prescriptions): implement canonical prescriptions, ConditionCheck interlocks, routes, and docs`
+  2. `fff1632` — `test(prescriptions): add prescription lifecycle, ConditionCheck, RBAC, and adapter tests`
+- **Cumulative Meaningful Commits (Both Repos):** `22` (`doctor-appointment-web`) + `6` (`doctor-appointment-mobile`) = **28 commits**.
 
-### Key Architectural, Concurrency & Privacy Decisions
+---
+
+## Increment 8 — Razorpay Test Payment Integration & Secrets Manager Bootstrap (Implemented & Testing Locally)
+
+### Key Architectural, Financial Safety & Operational Decisions
+1. **Secrets Manager Runtime Bootstrap (`backend/src/config/secrets.ts`, `restRouter.ts`, `paymentRecovery.ts`):**
+   - Loads `razorpayKeySecret`, `razorpayWebhookSecret`, optional `razorpayWebhookSecretPrevious` + `razorpayWebhookSecretPreviousExpiresAt`, and session secrets lazily via `@aws-sdk/client-secrets-manager` (`APP_SECRETS_ARN`) with container-level memory caching (`300s` TTL), concurrent cold-start deduplication, fail-closed JSON/key validation, and strict `rzp_test_*` key enforcement (zero secrets in Lambda `Environment.Variables`, responses, or audit logs).
+2. **Standard Razorpay Orders API & Canonical Order Recovery (`backend/src/providers/razorpayProvider.ts`):**
+   - Sends strictly the 5 documented standard `POST /v1/orders` fields (`{ amount, currency: "INR", receipt, partial_payment: false, notes }`), rejecting unsupported capture-override fields via Zod `.strict()` and relying on Razorpay Dashboard **Capture and refund settings**.
+   - Deterministic `32`-char `receipt = rcpt_<sha256(apptId).slice(0,24)>_g<gen>` (`<= 40` chars) enables timeout recovery via `GET /v1/orders?receipt=` without minting duplicate orders or bumping `orderGeneration`.
+3. **Separate State Machines, Capture Policy & Replay Guards (`backend/src/repositories/paymentRepository.ts`, `paymentService.ts`):**
+   - Tracks canonical `PaymentOrderRecord`, immutable `PaymentAttemptRecord`, global `RAZORPAY_PAY#<id>` capture replay locks, `RefundRecord` reservations, and `WebhookInboxRecord` (`PAYMENT_WEBHOOK#<eventId>`).
+   - Enforces `PAID` strictly on verified `status === "captured"` (keeping `"authorized"` distinct, never conflating payment status with `appointment.status`, and preserving `REJECTED`/`CANCELLED` appointments on late captures with `refundRecommended: true`).
+4. **Raw-Body Webhooks, Secret Rotation & Recovery Worker (`backend/src/handlers/paymentRoutes.ts`, `paymentRecovery.ts`, `infra/sam_template_prod.json`):**
+   - Verifies `X-Razorpay-Signature` over decoded raw bytes (`isBase64Encoded` supported) against both `current` and time-bounded `previous` secrets (`timingSafeEqual`), makes zero outbound HTTP calls in the webhook ack path (`<= 5s`), and durably commits either terminal state or `PENDING_RETRY` before returning `2xx`.
+   - Scheduled `PaymentRecoveryFunction` (`rate(5 minutes)`, `Timeout: 30`, `ReservedConcurrentExecutions: 1`, `CloudWatch` alarms + MetricFilter) sweeps due `CREATING` orders, `PENDING_RETRY` webhooks (`DEAD_LETTER` after 8 retries), and reserved `INITIATED`/`PENDING` refunds (`X-Refund-Idempotency` + `GET /payments/{id}/refunds`).
+
+### Key Architectural, Concurrency & Privacy Decisions (Increment 7)
 1. **Canonical Prescription & Append-Only Immutable Versions (`APPT_RX_LOCK#<apptId>`, `PRESCRIPTION#<rxId>`, `PRESCRIPTION_VER#<rxId>#<vPadded>`):**
    - Enforces exactly one canonical prescription per appointment (`rx_<cleanApptId>`), locked in dedicated partition `APPT_RX_LOCK#<apptId> / META` with `ConditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)"`.
    - Issued versions (`0001`, `0002`, ...) are stored as immutable version snapshots (`ConditionExpression: "attribute_not_exists(PK) AND attribute_not_exists(SK)"`); amendments never overwrite historical versions silently and require `expectedVersion` CAS + `amendmentReason`.
@@ -145,3 +166,7 @@
    - Pre-reads before a write suffer from TOCTOU races if an Admin suspends the doctor or a patient cancels the appointment in parallel. Adding DynamoDB `ConditionCheck` operations on those exact authoritative base records serializes prescription creation/amendment atomically against cancellation (`TransitionStatus`) and suspension (`UpdateApproval`), guaranteeing at most one side wins.
 4. **Why separate `APPT_RX_LOCK#<apptId>/META` from `APPT#<apptId>` and verify GSI reads against base keys?**
    - Giving the lock its own key namespace (`PK = APPT_RX_LOCK#<apptId>, SK = META`) avoids partition/key-existence confusion on shared `APPT#` partitions, while cross-checking `GSI1`/`GSI2` candidates against base `APPT#<apptId>/META` prevents eventual-consistency lag or stale projections from bypassing patient ownership or doctor approval rules.
+5. **How does Increment 8 prevent double captures, double refunds, and missed out-of-order webhooks?**
+   - Capture uses BOTH `PAYMENT_ORDER.version` CAS (`capturedAmountPaise === 0`) and a global `RAZORPAY_PAY#<paymentId>` conditional lock; partial/full refunds reserve `pendingRefundAmountPaise` in DynamoDB BEFORE calling Razorpay with `X-Refund-Idempotency` and only mark `PROCESSED` after confirmed `"processed"` status; verified webhooks never call `api.razorpay.com` inline (`<= 5s` ack) and persist either terminal state or `PENDING_RETRY` atomically before returning `200 OK` for bounded recovery by `PaymentRecoveryFunction`.
+6. **Why does webhook secret rotation enforce an explicit `previousExpiresAt` timestamp and avoid standard order-level `payment.capture` overrides?**
+   - Keeping an unexpiring previous secret would widen credential exposure indefinitely, whereas binding `previous` to an explicit `ExpiresAt` lets both 24h Razorpay auto-retries and multi-day manual Dashboard replays succeed cleanly inside the window before automatic retirement. Using standard `POST /v1/orders` fields (`amount`, `currency`, `receipt`, `partial_payment: false`, `notes`) + Dashboard auto-capture + `POST /payments/{id}/capture` fallback avoids account-gated `400 Bad Request` rejections.

@@ -1,26 +1,31 @@
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
 import { loadBackendConfig } from "../config/env.js";
+import { createSecretsLoader, type SecretsLoader } from "../config/secrets.js";
 import { createAppointmentRoutes } from "../handlers/appointmentRoutes.js";
 import { createAuthRoutes } from "../handlers/authRoutes.js";
 import { createDoctorRoutes } from "../handlers/doctorRoutes.js";
+import { createPaymentRoutes } from "../handlers/paymentRoutes.js";
 import { createPrescriptionRoutes } from "../handlers/prescriptionRoutes.js";
 import { createReportRoutes } from "../handlers/reportRoutes.js";
 import { createCognitoJwtVerifier, type JwtVerifier } from "../middleware/auth.js";
-import { createApiRouter, type RouteDefinition } from "../middleware/http.js";
+import { createApiRouter, toErrorResponse, type RouteDefinition } from "../middleware/http.js";
 import { RateLimiter } from "../middleware/rateLimit.js";
 import { AwsCognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
+import { HttpRazorpayProvider } from "../providers/razorpayProvider.js";
 import { AwsS3StorageProvider } from "../providers/s3StorageProvider.js";
 import { AppointmentRepository } from "../repositories/appointmentRepository.js";
 import { AuditRepository } from "../repositories/auditRepository.js";
 import { DoctorRepository } from "../repositories/doctorRepository.js";
 import { AwsDynamoDbAdapter } from "../repositories/dynamoAdapter.js";
 import { IdempotencyService } from "../repositories/idempotencyRepository.js";
+import { PaymentRepository } from "../repositories/paymentRepository.js";
 import { PrescriptionRepository } from "../repositories/prescriptionRepository.js";
 import { ReportRepository } from "../repositories/reportRepository.js";
 import { UserRepository } from "../repositories/userRepository.js";
 import { AppointmentService } from "../services/appointmentService.js";
 import { AuthService } from "../services/authService.js";
 import { DoctorService } from "../services/doctorService.js";
+import { PaymentService } from "../services/paymentService.js";
 import { PrescriptionService } from "../services/prescriptionService.js";
 import { ReportService } from "../services/reportService.js";
 
@@ -30,6 +35,7 @@ export interface RestRouterDependencies {
   appointmentService: AppointmentService;
   reportService: ReportService;
   prescriptionService: PrescriptionService;
+  paymentService: PaymentService;
   jwtVerifier: JwtVerifier;
   corsOrigin: string;
 }
@@ -42,6 +48,7 @@ export function buildRestRoutes(
     | "appointmentService"
     | "reportService"
     | "prescriptionService"
+    | "paymentService"
   >
 ): RouteDefinition[] {
   return [
@@ -50,6 +57,7 @@ export function buildRestRoutes(
     ...createAppointmentRoutes(deps.appointmentService),
     ...createReportRoutes(deps.reportService),
     ...createPrescriptionRoutes(deps.prescriptionService),
+    ...createPaymentRoutes(deps.paymentService),
   ];
 }
 
@@ -61,8 +69,13 @@ export function createRestRouter(deps: RestRouterDependencies) {
   });
 }
 
-function createDefaultDependencies(): RestRouterDependencies {
+async function createDefaultDependencies(
+  customSecretsLoader?: SecretsLoader
+): Promise<RestRouterDependencies> {
   const config = loadBackendConfig();
+  const secretsLoader = customSecretsLoader ?? createSecretsLoader({ config });
+  const secrets = await secretsLoader.getSecrets();
+
   const db = new AwsDynamoDbAdapter({
     tableName: config.DYNAMODB_TABLE_NAME,
     region: config.AWS_REGION,
@@ -84,6 +97,7 @@ function createDefaultDependencies(): RestRouterDependencies {
   const reports = new ReportRepository(db);
   const audit = new AuditRepository(db);
   const prescriptions = new PrescriptionRepository(db, audit);
+  const payments = new PaymentRepository(db, audit);
   const idempotency = new IdempotencyService(db);
   const rateLimiter = new RateLimiter(db);
 
@@ -92,7 +106,7 @@ function createDefaultDependencies(): RestRouterDependencies {
     cognito,
     audit,
     rateLimiter,
-    sessionEncryptionKey: config.SESSION_ENCRYPTION_KEY,
+    sessionEncryptionKey: secrets.sessionEncryptionKey ?? config.SESSION_ENCRYPTION_KEY,
   });
   const doctorService = new DoctorService({
     doctors,
@@ -126,6 +140,20 @@ function createDefaultDependencies(): RestRouterDependencies {
     idempotency,
     rateLimiter,
   });
+  const razorpay = new HttpRazorpayProvider({
+    keyId: config.RAZORPAY_KEY_ID,
+    getKeySecret: async () => (await secretsLoader.getSecrets()).razorpayKeySecret,
+  });
+  const paymentService = new PaymentService({
+    payments,
+    appointments,
+    doctorService,
+    audits: audit,
+    idempotency,
+    razorpay,
+    secretsLoader,
+    rateLimiter,
+  });
 
   const jwtVerifier = createCognitoJwtVerifier({
     userPoolId: config.COGNITO_USER_POOL_ID,
@@ -138,21 +166,40 @@ function createDefaultDependencies(): RestRouterDependencies {
     appointmentService,
     reportService,
     prescriptionService,
+    paymentService,
     jwtVerifier,
     corsOrigin: config.ALLOWED_CORS_ORIGIN,
   };
 }
 
-export function createRestRouterHandler(deps?: RestRouterDependencies) {
-  let cachedRouter: ((event: APIGatewayProxyEvent) => Promise<APIGatewayProxyResult>) | undefined;
+export function createRestRouterHandler(
+  deps?: RestRouterDependencies,
+  options?: { secretsLoader?: SecretsLoader }
+) {
+  let cachedRouterPromise:
+    | Promise<(event: APIGatewayProxyEvent) => Promise<APIGatewayProxyResult>>
+    | undefined;
 
   return async function handleRestApiEvent(
     event: APIGatewayProxyEvent
   ): Promise<APIGatewayProxyResult> {
-    if (!cachedRouter) {
-      cachedRouter = createRestRouter(deps ?? createDefaultDependencies());
+    try {
+      if (!cachedRouterPromise) {
+        cachedRouterPromise = (async () => {
+          const resolved = deps ?? (await createDefaultDependencies(options?.secretsLoader));
+          return createRestRouter(resolved);
+        })().catch((err) => {
+          cachedRouterPromise = undefined;
+          throw err;
+        });
+      }
+      const router = await cachedRouterPromise;
+      return await router(event);
+    } catch (err) {
+      const requestId = event.requestContext?.requestId ?? `req-${Date.now()}`;
+      const corsOrigin = deps?.corsOrigin ?? loadBackendConfig().ALLOWED_CORS_ORIGIN;
+      return toErrorResponse(err, requestId, corsOrigin);
     }
-    return cachedRouter(event);
   };
 }
 

@@ -22,7 +22,7 @@
     },
     "AppSecretsArn": {
       "Type": "String",
-      "Description": "ARN of KMS-encrypted AWS Secrets Manager secret holding razorpayKeySecret, otpHmacSecret, and sessionEncryptionKey"
+      "Description": "ARN of KMS-encrypted AWS Secrets Manager secret holding razorpayKeySecret, razorpayWebhookSecret, optional razorpayWebhookSecretPrevious/ExpiresAt, otpHmacSecret, and sessionEncryptionKey"
     }
   },
   "Globals": {
@@ -551,6 +551,111 @@
             }
           }
         }
+      }
+    },
+    "PaymentRecoveryFunction": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "CodeUri": "../backend/dist/",
+        "Handler": "handlers/paymentRecovery.handler",
+        "Timeout": 30,
+        "ReservedConcurrentExecutions": 1,
+        "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
+        "Environment": {
+          "Variables": {
+            "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
+            "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
+            "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+            "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
+            "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" }
+          }
+        },
+        "Policies": [
+          {
+            "DynamoDBCrudPolicy": {
+              "TableName": { "Ref": "DoctorAppointmentTable" }
+            }
+          },
+          {
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": { "Ref": "AppSecretsArn" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["kms:Decrypt"],
+                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+              }
+            ]
+          }
+        ],
+        "Events": {
+          "RecoverySchedule": {
+            "Type": "Schedule",
+            "Properties": {
+              "Schedule": "rate(5 minutes)",
+              "Description": "Bounded recovery sweep for stale Razorpay order leases, out-of-order webhook inbox items, and pending refunds",
+              "Enabled": true
+            }
+          }
+        }
+      }
+    },
+    "PaymentRecoveryLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": { "Fn::Sub": "/aws/lambda/${PaymentRecoveryFunction}" },
+        "RetentionInDays": 30
+      }
+    },
+    "PaymentRecoveryDeadLetterMetricFilter": {
+      "Type": "AWS::Logs::MetricFilter",
+      "Properties": {
+        "LogGroupName": { "Ref": "PaymentRecoveryLogGroup" },
+        "FilterPattern": "PAYMENT_RECOVERY_EXHAUSTED_OR_DEAD_LETTER",
+        "MetricTransformations": [
+          {
+            "MetricName": "PaymentRecoveryExhaustedOrDeadLetterCount",
+            "MetricNamespace": "DoctorAppointment/Payments",
+            "MetricValue": "1"
+          }
+        ]
+      }
+    },
+    "PaymentRecoveryErrorAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Alerts when PaymentRecoveryFunction raises any unhandled invocation error",
+        "Namespace": "AWS/Lambda",
+        "MetricName": "Errors",
+        "Dimensions": [
+          {
+            "Name": "FunctionName",
+            "Value": { "Ref": "PaymentRecoveryFunction" }
+          }
+        ],
+        "Statistic": "Sum",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching"
+      }
+    },
+    "PaymentRecoveryDeadLetterAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Alerts when payment webhooks reach DEAD_LETTER or order/refund recovery exhausts retries",
+        "Namespace": "DoctorAppointment/Payments",
+        "MetricName": "PaymentRecoveryExhaustedOrDeadLetterCount",
+        "Statistic": "Sum",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching"
       }
     }
   },
