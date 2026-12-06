@@ -6,10 +6,12 @@ import { createSecretsLoader } from "../../../backend/src/config/secrets.js";
 import type { JwtVerifier } from "../../../backend/src/middleware/auth.js";
 import { RateLimiter } from "../../../backend/src/middleware/rateLimit.js";
 import { computeCheckoutSignature } from "../../../backend/src/providers/razorpayProvider.js";
+import { NoopWebSocketPublisher } from "../../../backend/src/providers/websocketProvider.js";
 import { AppointmentRepository } from "../../../backend/src/repositories/appointmentRepository.js";
 import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
 import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
 import { IdempotencyService } from "../../../backend/src/repositories/idempotencyRepository.js";
+import { NotificationRepository } from "../../../backend/src/repositories/notificationRepository.js";
 import { PaymentRepository } from "../../../backend/src/repositories/paymentRepository.js";
 import { PrescriptionRepository } from "../../../backend/src/repositories/prescriptionRepository.js";
 import { ReportRepository } from "../../../backend/src/repositories/reportRepository.js";
@@ -17,6 +19,7 @@ import { UserRepository } from "../../../backend/src/repositories/userRepository
 import { AppointmentService } from "../../../backend/src/services/appointmentService.js";
 import { AuthService } from "../../../backend/src/services/authService.js";
 import { DoctorService } from "../../../backend/src/services/doctorService.js";
+import { NotificationService } from "../../../backend/src/services/notificationService.js";
 import { PaymentService } from "../../../backend/src/services/paymentService.js";
 import { PrescriptionService } from "../../../backend/src/services/prescriptionService.js";
 import { ReportService } from "../../../backend/src/services/reportService.js";
@@ -142,6 +145,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
     const audit = new AuditRepository(db);
     const prescriptions = new PrescriptionRepository(db, audit);
     const payments = new PaymentRepository(db, audit);
+    const notifications = new NotificationRepository(db);
     const idempotency = new IdempotencyService(db);
     const rateLimiter = new RateLimiter(db);
 
@@ -158,6 +162,11 @@ describe("Unified REST Router Entrypoint Integration", () => {
     const nowDate = new Date(epoch * 1000);
     const nowSeconds = () => epoch;
 
+    let notificationService!: NotificationService;
+    const emitOutbox = async (outboxId: string) => {
+      await notificationService.processOutboxEvent(outboxId);
+    };
+
     const authService = new AuthService({
       users,
       cognito,
@@ -172,6 +181,20 @@ describe("Unified REST Router Entrypoint Integration", () => {
       cognito,
       audit,
       nowSeconds,
+      onNotificationOutboxCreated: emitOutbox,
+    });
+    notificationService = new NotificationService({
+      notifications,
+      users,
+      doctors,
+      doctorService,
+      audits: audit,
+      wsPublisher: new NoopWebSocketPublisher(),
+      idempotency,
+      rateLimiter,
+      enableNotificationEmails: false,
+      wsEndpoint: "wss://ws.example.com/prod",
+      nowSeconds,
     });
     const appointmentService = new AppointmentService({
       appointments,
@@ -181,6 +204,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       audit,
       idempotency,
       nowSeconds,
+      onNotificationOutboxCreated: emitOutbox,
     });
     const reportService = new ReportService({
       reports,
@@ -190,6 +214,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       audits: audit,
       rateLimiter,
       nowSeconds,
+      onNotificationOutboxCreated: emitOutbox,
     });
     const prescriptionService = new PrescriptionService({
       prescriptions,
@@ -201,6 +226,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       idempotency,
       rateLimiter,
       nowSeconds,
+      onNotificationOutboxCreated: emitOutbox,
     });
     const paymentService = new PaymentService({
       payments,
@@ -212,6 +238,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       secretsLoader,
       rateLimiter,
       nowSeconds,
+      onNotificationOutboxCreated: emitOutbox,
     });
 
     await users.createUserProfile({
@@ -251,6 +278,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       reportService,
       prescriptionService,
       paymentService,
+      notificationService,
       jwtVerifier: testJwtVerifier,
       corsOrigin: "http://localhost:3000",
     });
@@ -534,5 +562,57 @@ describe("Unified REST Router Entrypoint Integration", () => {
       })
     );
     expect(refundRes.statusCode).toBe(200);
+
+    // Mounted Increment 9A notification & ticket routes
+    const ticketRes = await unifiedHandler(
+      makeEvent({
+        method: "POST",
+        path: "/realtime/ws-ticket",
+        caller: patientCaller,
+      })
+    );
+    expect(ticketRes.statusCode).toBe(200);
+    expect((JSON.parse(ticketRes.body) as { expiresInSeconds: number }).expiresInSeconds).toBe(
+      30
+    );
+
+    const notifListRes = await unifiedHandler(
+      makeEvent({
+        method: "GET",
+        path: "/notifications",
+        caller: patientCaller,
+      })
+    );
+    expect(notifListRes.statusCode).toBe(200);
+    const notifListBody = JSON.parse(notifListRes.body) as {
+      items: Array<{ notificationId: string }>;
+      unreadCount: number;
+    };
+    expect(notifListBody.items.length).toBeGreaterThanOrEqual(4);
+    expect(notifListBody.unreadCount).toBe(notifListBody.items.length);
+
+    expect(
+      (
+        await unifiedHandler(
+          makeEvent({
+            method: "GET",
+            path: "/notifications/unread-count",
+            caller: patientCaller,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
+
+    const markReadRes = await unifiedHandler(
+      makeEvent({
+        method: "PATCH",
+        path: `/notifications/${notifListBody.items[0]!.notificationId}/read`,
+        caller: patientCaller,
+      })
+    );
+    expect(markReadRes.statusCode).toBe(200);
+    expect((JSON.parse(markReadRes.body) as { unreadCount: number }).unreadCount).toBe(
+      notifListBody.unreadCount - 1
+    );
   });
 });

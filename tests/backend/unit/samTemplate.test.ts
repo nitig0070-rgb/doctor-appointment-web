@@ -176,4 +176,57 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     expect(template.Resources.PaymentRecoveryErrorAlarm?.Type).toBe("AWS::CloudWatch::Alarm");
     expect(template.Resources.PaymentRecoveryDeadLetterAlarm?.Type).toBe("AWS::CloudWatch::Alarm");
   });
+
+  it("wires WebSocket routes, integrations, invoke permissions, and NotificationRecoveryFunction with least privilege", () => {
+    expect(template.Resources.WebSocketConnectRoute?.Type).toBe("AWS::ApiGatewayV2::Route");
+    expect(template.Resources.WebSocketDisconnectRoute?.Type).toBe("AWS::ApiGatewayV2::Route");
+    expect(template.Resources.WebSocketDefaultRoute?.Type).toBe("AWS::ApiGatewayV2::Route");
+    expect(template.Resources.WebSocketConnectIntegration?.Type).toBe(
+      "AWS::ApiGatewayV2::Integration"
+    );
+    expect(template.Resources.WebSocketDisconnectIntegration?.Type).toBe(
+      "AWS::ApiGatewayV2::Integration"
+    );
+    expect(template.Resources.WebSocketDefaultIntegration?.Type).toBe(
+      "AWS::ApiGatewayV2::Integration"
+    );
+    expect(template.Resources.WebSocketInvokePermission?.Type).toBe("AWS::Lambda::Permission");
+    expect(template.Resources.WebSocketInvokePermission?.Properties?.Principal).toBe(
+      "apigateway.amazonaws.com"
+    );
+
+    const notifFn = template.Resources.NotificationRecoveryFunction;
+    expect(notifFn?.Type).toBe("AWS::Serverless::Function");
+    const notifProps = notifFn?.Properties as {
+      Handler: string;
+      Timeout: number;
+      ReservedConcurrentExecutions: number;
+      Environment: { Variables: Record<string, unknown> };
+      Events: Record<string, { Type: string; Properties: { Schedule: string; Enabled: boolean } }>;
+      Policies: Array<{ Statement?: Array<{ Action: string[] }> }>;
+    };
+    expect(notifProps.Handler).toBe("handlers/notificationRecovery.handler");
+    expect(notifProps.Timeout).toBe(30);
+    expect(notifProps.ReservedConcurrentExecutions).toBe(1);
+    expect(notifProps.Environment.Variables.ENABLE_NOTIFICATION_EMAILS).toBe("false");
+    expect(notifProps.Environment.Variables.WEBSOCKET_ENDPOINT).toBeDefined();
+    expect(notifProps.Events.NotificationRecoverySchedule?.Properties.Schedule).toBe(
+      "rate(2 minutes)"
+    );
+    const notifActions = notifProps.Policies.flatMap((p) => p.Statement ?? []).flatMap(
+      (s) => s.Action
+    );
+    expect(notifActions).toContain("execute-api:ManageConnections");
+    expect(notifActions.some((a) => a.startsWith("s3:"))).toBe(false);
+    expect(notifActions.some((a) => a.startsWith("secretsmanager:"))).toBe(false);
+
+    expect(template.Resources.NotificationRecoveryLogGroup?.Type).toBe("AWS::Logs::LogGroup");
+    expect(template.Resources.NotificationRecoveryDeadLetterMetricFilter?.Type).toBe(
+      "AWS::Logs::MetricFilter"
+    );
+    expect(template.Resources.NotificationRecoveryErrorAlarm?.Type).toBe("AWS::CloudWatch::Alarm");
+    expect(template.Resources.NotificationRecoveryDeadLetterAlarm?.Type).toBe(
+      "AWS::CloudWatch::Alarm"
+    );
+  });
 });
