@@ -273,6 +273,7 @@ describe("Increment 8 Payments, Webhooks, Refunds, Recovery & Secrets Integratio
     router = createApiRouter({
       routes: createPaymentRoutes(paymentService),
       jwtVerifier,
+      users: usersRepo,
       corsOrigin: "http://localhost:3000",
     });
 
@@ -299,6 +300,16 @@ describe("Increment 8 Payments, Webhooks, Refunds, Recovery & Secrets Integratio
       status: "CONFIRMED",
       emailVerified: true,
       approvalStatus: "APPROVED",
+      now: nowDate,
+    });
+    await usersRepo.createUserProfile({
+      userId: adminUser.userId,
+      name: "Admin User",
+      email: adminUser.email,
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
       now: nowDate,
     });
 

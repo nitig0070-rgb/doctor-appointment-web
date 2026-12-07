@@ -91,6 +91,18 @@ function AdminDashboardContent() {
           >
             Audit Logs
           </Link>
+          <Link
+            href="/admin/users"
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+          >
+            Users & Roles
+          </Link>
+          <Link
+            href="/admin/settings"
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+          >
+            System Config
+          </Link>
         </div>
 
         <div className="flex items-center gap-2">

@@ -27,6 +27,7 @@ export type SessionEndReason = "manual" | "expired" | "unauthorized";
 export interface SessionListenerEvent {
   session: StoredAuthSession | null;
   profile: AuthoritativeUserProfile | null;
+  tokensRefreshed?: boolean;
   endReason?: SessionEndReason;
 }
 
@@ -117,10 +118,11 @@ export class AuthSessionManager {
     };
   }
 
-  private emit(endReason?: SessionEndReason): void {
+  private emit(endReason?: SessionEndReason, tokensRefreshed = false): void {
     const snapshot: SessionListenerEvent = {
       session: this.session ? { ...this.session } : null,
       profile: this.authoritativeProfile ? { ...this.authoritativeProfile } : null,
+      ...(tokensRefreshed ? { tokensRefreshed: true } : {}),
       ...(endReason ? { endReason } : {}),
     };
     for (const listener of this.listeners) {
@@ -270,7 +272,7 @@ export class AuthSessionManager {
         };
         this.session = updated;
         this.persistSession(updated);
-        this.emit();
+        this.emit(undefined, true);
         return updated.accessToken;
       } catch (err) {
         if (this.sessionGeneration === expectedGeneration) {

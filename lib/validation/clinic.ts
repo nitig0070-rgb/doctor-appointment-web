@@ -128,6 +128,13 @@ export function parseAccountRestriction(err: unknown): AccountRestrictionInfo | 
       message: err.message || "Account is suspended.",
     };
   }
+  if (reason === "DOCTOR_REJECTED" && approvalStatus === "REJECTED") {
+    return {
+      reason: "DOCTOR_REJECTED",
+      approvalStatus: "REJECTED",
+      message: err.message || "Doctor registration was rejected by Admin.",
+    };
+  }
   if (reason === "DOCTOR_PENDING_APPROVAL" && approvalStatus === "PENDING_APPROVAL") {
     return {
       reason: "DOCTOR_PENDING_APPROVAL",

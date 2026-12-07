@@ -1,13 +1,47 @@
 import {
   buildSafeUpdateExpression,
+  queryWithFilterPagination,
   type DynamoDbAdapter,
   type DynamoItem,
 } from "./dynamoAdapter.js";
-import type { UserRole } from "../types/common.js";
+import { AppError, type UserRole } from "../types/common.js";
 
 export type UserAccountStatus = "UNCONFIRMED" | "CONFIRMED";
-export type AccountApprovalStatus = "ACTIVE" | "PENDING_APPROVAL" | "APPROVED" | "SUSPENDED";
+export type AccountApprovalStatus =
+  | "ACTIVE"
+  | "PENDING_APPROVAL"
+  | "APPROVED"
+  | "SUSPENDED"
+  | "REJECTED";
 export type OtpSessionState = "ACTIVE" | "VERIFYING" | "CONSUMED" | "LOCKED";
+
+export interface SystemConfigValues {
+  configId: "SYSTEM";
+  clinicName: string;
+  patientSelfRegistrationEnabled: boolean;
+  doctorSelfRegistrationEnabled: boolean;
+  defaultConsultationFeeInr: number;
+  maxSlotDurationMinutes: number;
+  maintenanceBanner: string;
+  version: number;
+}
+
+export type SystemConfigRecord = DynamoItem &
+  SystemConfigValues & {
+    updatedAt: string;
+    updatedByUserId?: string;
+  };
+
+export const DEFAULT_SYSTEM_CONFIG: SystemConfigValues = {
+  configId: "SYSTEM",
+  clinicName: "CarePortal Clinic",
+  patientSelfRegistrationEnabled: true,
+  doctorSelfRegistrationEnabled: true,
+  defaultConsultationFeeInr: 500,
+  maxSlotDurationMinutes: 120,
+  maintenanceBanner: "",
+  version: 0,
+};
 
 export interface UserProfileRecord extends DynamoItem {
   userId: string;
@@ -140,6 +174,202 @@ export class UserRepository {
       key: { PK: `USER#${userId}`, SK: "PROFILE" },
       ...expr,
     });
+  }
+
+  async listUsersByRole(params: {
+    role: UserRole;
+    approvalStatus?: AccountApprovalStatus;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ items: UserProfileRecord[]; nextCursor?: string; hasMore: boolean }> {
+    const names: Record<string, string> = {};
+    const values: Record<string, unknown> = {
+      ":pk": `USERS#${params.role}`,
+    };
+    const filterClauses: string[] = [];
+
+    if (params.approvalStatus) {
+      names["#ap"] = "approvalStatus";
+      values[":ap"] = params.approvalStatus;
+      filterClauses.push("#ap = :ap");
+    }
+
+    const res = await queryWithFilterPagination<UserProfileRecord>(this.db, {
+      indexName: "GSI1",
+      keyConditionExpression: "GSI1PK = :pk",
+      ...(filterClauses.length > 0
+        ? {
+            filterExpression: filterClauses.join(" AND "),
+            expressionAttributeNames: names,
+          }
+        : {}),
+      expressionAttributeValues: values,
+      limit: Math.min(Math.max(params.limit ?? 20, 1), 50),
+      cursor: params.cursor,
+      scanIndexForward: true,
+    });
+
+    return {
+      items: res.items,
+      ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}),
+      hasMore: res.hasMore,
+    };
+  }
+
+  async updateUserApprovalStatus(params: {
+    userId: string;
+    approvalStatus: AccountApprovalStatus;
+    nowIso: string;
+  }): Promise<UserProfileRecord> {
+    const updated = await this.db.update<UserProfileRecord>({
+      key: { PK: `USER#${params.userId}`, SK: "PROFILE" },
+      updateExpression: "SET #ap = :ap, #upd = :upd",
+      conditionExpression: "attribute_exists(PK)",
+      expressionAttributeNames: {
+        "#ap": "approvalStatus",
+        "#upd": "updatedAt",
+      },
+      expressionAttributeValues: {
+        ":ap": params.approvalStatus,
+        ":upd": params.nowIso,
+      },
+    });
+    return updated!;
+  }
+
+  async updateUserRoleAndStatus(params: {
+    userId: string;
+    role: UserRole;
+    name: string;
+    approvalStatus: AccountApprovalStatus;
+    doctorId?: string;
+    clearDoctorId?: boolean;
+    nowIso: string;
+  }): Promise<UserProfileRecord> {
+    const nameLower = params.name.trim().toLowerCase();
+    const fields: Record<string, unknown> = {
+      role: params.role,
+      GSI1PK: `USERS#${params.role}`,
+      GSI1SK: `NAME#${nameLower}#${params.userId}`,
+      approvalStatus: params.approvalStatus,
+      updatedAt: params.nowIso,
+    };
+    if (params.doctorId !== undefined) {
+      fields.doctorId = params.doctorId;
+    }
+    const expr = buildSafeUpdateExpression(
+      fields,
+      {},
+      params.clearDoctorId ? ["doctorId"] : []
+    );
+    const updated = await this.db.update<UserProfileRecord>({
+      key: { PK: `USER#${params.userId}`, SK: "PROFILE" },
+      updateExpression: expr.updateExpression,
+      conditionExpression: "attribute_exists(PK)",
+      expressionAttributeNames: expr.expressionAttributeNames,
+      expressionAttributeValues: expr.expressionAttributeValues,
+    });
+    return updated!;
+  }
+
+  async getSystemConfig(): Promise<SystemConfigRecord> {
+    const existing = await this.db.get<SystemConfigRecord>({
+      PK: "CONFIG#SYSTEM",
+      SK: "SETTINGS",
+    });
+    if (existing) {
+      return existing;
+    }
+    return {
+      PK: "CONFIG#SYSTEM",
+      SK: "SETTINGS",
+      configId: DEFAULT_SYSTEM_CONFIG.configId,
+      clinicName: DEFAULT_SYSTEM_CONFIG.clinicName,
+      patientSelfRegistrationEnabled: DEFAULT_SYSTEM_CONFIG.patientSelfRegistrationEnabled,
+      doctorSelfRegistrationEnabled: DEFAULT_SYSTEM_CONFIG.doctorSelfRegistrationEnabled,
+      defaultConsultationFeeInr: DEFAULT_SYSTEM_CONFIG.defaultConsultationFeeInr,
+      maxSlotDurationMinutes: DEFAULT_SYSTEM_CONFIG.maxSlotDurationMinutes,
+      maintenanceBanner: DEFAULT_SYSTEM_CONFIG.maintenanceBanner,
+      version: DEFAULT_SYSTEM_CONFIG.version,
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    };
+  }
+
+  async upsertSystemConfig(input: {
+    clinicName: string;
+    patientSelfRegistrationEnabled: boolean;
+    doctorSelfRegistrationEnabled: boolean;
+    defaultConsultationFeeInr: number;
+    maxSlotDurationMinutes: number;
+    maintenanceBanner: string;
+    expectedVersion?: number;
+    updatedByUserId: string;
+    nowIso: string;
+  }): Promise<SystemConfigRecord> {
+    const existing = await this.db.get<SystemConfigRecord>({
+      PK: "CONFIG#SYSTEM",
+      SK: "SETTINGS",
+    });
+    const currentVersion = existing?.version ?? 0;
+    if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+      throw new AppError(
+        409,
+        "CONFLICT",
+        "System configuration was modified by another admin; reload and retry"
+      );
+    }
+
+    const nextRecord: SystemConfigRecord = {
+      PK: "CONFIG#SYSTEM",
+      SK: "SETTINGS",
+      entityKind: "SYSTEM_CONFIG",
+      configId: "SYSTEM",
+      clinicName: input.clinicName.trim(),
+      patientSelfRegistrationEnabled: input.patientSelfRegistrationEnabled,
+      doctorSelfRegistrationEnabled: input.doctorSelfRegistrationEnabled,
+      defaultConsultationFeeInr: input.defaultConsultationFeeInr,
+      maxSlotDurationMinutes: input.maxSlotDurationMinutes,
+      maintenanceBanner: input.maintenanceBanner.trim(),
+      version: currentVersion + 1,
+      updatedAt: input.nowIso,
+      updatedByUserId: input.updatedByUserId,
+    };
+
+    if (!existing) {
+      await this.db.put({
+        item: nextRecord,
+        conditionExpression: "attribute_not_exists(PK)",
+      });
+    } else {
+      const expr = buildSafeUpdateExpression({
+        entityKind: "SYSTEM_CONFIG",
+        configId: "SYSTEM",
+        clinicName: nextRecord.clinicName,
+        patientSelfRegistrationEnabled: nextRecord.patientSelfRegistrationEnabled,
+        doctorSelfRegistrationEnabled: nextRecord.doctorSelfRegistrationEnabled,
+        defaultConsultationFeeInr: nextRecord.defaultConsultationFeeInr,
+        maxSlotDurationMinutes: nextRecord.maxSlotDurationMinutes,
+        maintenanceBanner: nextRecord.maintenanceBanner,
+        version: nextRecord.version,
+        updatedAt: nextRecord.updatedAt,
+        updatedByUserId: nextRecord.updatedByUserId,
+      });
+      await this.db.update({
+        key: { PK: "CONFIG#SYSTEM", SK: "SETTINGS" },
+        updateExpression: expr.updateExpression,
+        conditionExpression: "#verCond = :expectedVer",
+        expressionAttributeNames: {
+          ...expr.expressionAttributeNames,
+          "#verCond": "version",
+        },
+        expressionAttributeValues: {
+          ...expr.expressionAttributeValues,
+          ":expectedVer": currentVersion,
+        },
+      });
+    }
+
+    return nextRecord;
   }
 
   async getOtpCooldown(emailHash: string): Promise<OtpCooldownRecord | null> {

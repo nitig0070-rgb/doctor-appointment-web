@@ -10,9 +10,10 @@ import { useAuth } from "../hooks/useAuth";
 export function LoginOtpForm({
   portal = "default",
 }: {
-  portal?: "default" | "doctor";
+  portal?: "default" | "doctor" | "admin";
 }) {
   const isDoctorPortal = portal === "doctor";
+  const isAdminPortal = portal === "admin";
   const router = useRouter();
   const searchParams = useSearchParams();
   const {
@@ -102,19 +103,26 @@ export function LoginOtpForm({
 
   if (accountRestriction) {
     const isSuspended = accountRestriction.reason === "ACCOUNT_SUSPENDED";
+    const isRejected = accountRestriction.reason === "DOCTOR_REJECTED";
     return (
       <section className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
         <p className="text-xs font-bold uppercase tracking-wider text-rose-700">
           {accountRestriction.approvalStatus}
         </p>
         <h1 className="mt-1 text-xl font-bold text-slate-900">
-          {isSuspended ? "Account Suspended" : "Account Pending Admin Approval"}
+          {isSuspended
+            ? "Account Suspended"
+            : isRejected
+              ? "Doctor Application Rejected"
+              : "Account Pending Admin Approval"}
         </h1>
         <p className="mt-2 text-sm text-slate-600">{accountRestriction.message}</p>
         <p className="mt-2 text-xs text-slate-500">
           {isSuspended
             ? "Contact your clinic administrator if you believe this suspension is in error."
-            : "Your doctor profile has not been approved yet. Please wait for an administrator to approve it."}
+            : isRejected
+              ? "Your clinician registration was not approved by an administrator. Contact support for clarification."
+              : "Your doctor profile has not been approved yet. Please wait for an administrator to approve it."}
         </p>
         <button
           type="button"
@@ -139,13 +147,24 @@ export function LoginOtpForm({
           Clinician Portal
         </p>
       ) : null}
+      {isAdminPortal ? (
+        <p className="mb-2 inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-slate-800">
+          Admin Portal
+        </p>
+      ) : null}
       <h1 className="text-xl font-bold text-slate-900">
-        {isDoctorPortal ? "Doctor Sign In" : "Sign in with Email OTP"}
+        {isDoctorPortal
+          ? "Doctor Sign In"
+          : isAdminPortal
+            ? "Admin Sign In"
+            : "Sign in with Email OTP"}
       </h1>
       <p className="mt-1 text-sm text-slate-600">
         {isDoctorPortal
           ? "Approved Doctors sign in using one-time email verification. Newly registered doctors require Admin approval before login OTPs are issued."
-          : "Confirmed Patients, approved Doctors, and Admins sign in using one-time email verification."}
+          : isAdminPortal
+            ? "Authorized Clinic Administrators sign in using one-time email verification. Public administrator registration is disabled."
+            : "Confirmed Patients, approved Doctors, and Admins sign in using one-time email verification."}
       </p>
 
       {reasonParam === "expired" || sessionEndReason === "expired" ? (
@@ -251,6 +270,18 @@ export function LoginOtpForm({
               </Link>
             </p>
           </>
+        ) : isAdminPortal ? (
+          <>
+            <p className="text-slate-500">
+              Admin accounts are provisioned strictly by existing administrators.
+            </p>
+            <p>
+              Patient or Doctor?{" "}
+              <Link href="/login" className="font-semibold text-sky-700 hover:underline">
+                Return to general sign in
+              </Link>
+            </p>
+          </>
         ) : (
           <>
             <p>
@@ -267,6 +298,12 @@ export function LoginOtpForm({
               {" · "}
               <Link href="/doctor/register" className="font-semibold text-sky-700 hover:underline">
                 Doctor signup
+              </Link>
+            </p>
+            <p>
+              Administrator?{" "}
+              <Link href="/admin/login" className="font-semibold text-sky-700 hover:underline">
+                Admin sign in
               </Link>
             </p>
           </>

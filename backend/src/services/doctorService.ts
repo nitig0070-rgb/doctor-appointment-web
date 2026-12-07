@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { requireRole } from "../middleware/auth.js";
 import type { CognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
+import type { AppointmentRepository } from "../repositories/appointmentRepository.js";
 import type { AuditRepository } from "../repositories/auditRepository.js";
 import type {
   DoctorProfileRecord,
@@ -11,7 +12,11 @@ import type {
 import type { NotificationOutboxEventInput } from "../repositories/notificationRepository.js";
 import type { UserRepository } from "../repositories/userRepository.js";
 import { safeTextSchema } from "../security/sanitize.js";
-import { AppError, type AuthenticatedUser } from "../types/common.js";
+import {
+  AppError,
+  type AppointmentStatus,
+  type AuthenticatedUser,
+} from "../types/common.js";
 import {
   CLINIC_TIMEZONE,
   parseStrictCalendarDate,
@@ -41,10 +46,41 @@ const createDoctorSchema = z
 
 const updateApprovalSchema = z
   .object({
-    approvalStatus: z.enum(["APPROVED", "SUSPENDED"]),
+    approvalStatus: z.enum(["APPROVED", "SUSPENDED", "REJECTED"]),
     reason: safeTextSchema({ field: "reason", min: 2, max: 200 }).optional(),
   })
   .strict();
+
+const updateDoctorProfileSchema = z
+  .object({
+    name: safeTextSchema({ field: "name", min: 2, max: 80 }),
+    specialty: safeTextSchema({ field: "specialty", min: 2, max: 60 }),
+    qualifications: safeTextSchema({ field: "qualifications", min: 2, max: 120 }),
+    experienceYears: z.coerce.number().int().min(0).max(70),
+    consultationFeeInr: z.coerce.number().int().min(50).max(50000),
+  })
+  .strict();
+
+const listDoctorPatientsQuerySchema = z
+  .object({
+    q: safeTextSchema({ field: "q", min: 1, max: 80 }).optional(),
+    limit: z.preprocess(
+      (v) => (v === "" ? undefined : v),
+      z.coerce.number().int().min(1).max(50).default(20)
+    ),
+    cursor: z.string().trim().max(128).optional(),
+  })
+  .strict();
+
+export interface DoctorAuthorizedPatientView {
+  patientId: string;
+  patientName: string;
+  appointmentCount: number;
+  latestAppointmentId: string;
+  latestAppointmentDate: string;
+  latestStartTime: string;
+  latestStatus: AppointmentStatus;
+}
 
 const createSlotSchema = z
   .object({
@@ -59,7 +95,7 @@ const listDoctorsQuerySchema = z
   .object({
     q: safeTextSchema({ field: "q", min: 1, max: 80 }).optional(),
     specialty: safeTextSchema({ field: "specialty", min: 1, max: 60 }).optional(),
-    status: z.enum(["PENDING_APPROVAL", "APPROVED", "SUSPENDED"]).optional(),
+    status: z.enum(["PENDING_APPROVAL", "APPROVED", "SUSPENDED", "REJECTED"]).optional(),
     limit: z.coerce.number().int().min(1).max(50).optional(),
     cursor: z.string().trim().max(1024).optional(),
   })
@@ -87,6 +123,7 @@ export class DoctorService {
       users: UserRepository;
       cognito: CognitoAuthProvider;
       audit: AuditRepository;
+      appointments?: AppointmentRepository;
       nowSeconds?: () => number;
       onNotificationOutboxCreated?: (outboxId: string) => Promise<void>;
     }
@@ -120,6 +157,7 @@ export class DoctorService {
       !doctorProfile ||
       userProfile.status !== "CONFIRMED" ||
       !userProfile.emailVerified ||
+      userProfile.role !== "DOCTOR" ||
       userProfile.approvalStatus !== "APPROVED" ||
       doctorProfile.approvalStatus !== "APPROVED"
     ) {
@@ -244,10 +282,15 @@ export class DoctorService {
 
     const approvalOutboxId = `obx_doc_${doctor.doctorId}_v${doctor.version + 1}`;
     const approvalNowEpoch = this.nowEpoch();
+    const eventType =
+      input.approvalStatus === "APPROVED"
+        ? "DOCTOR_APPROVED"
+        : input.approvalStatus === "REJECTED"
+          ? "DOCTOR_REJECTED"
+          : "DOCTOR_SUSPENDED";
     const approvalOutboxEvent: NotificationOutboxEventInput = {
       outboxId: approvalOutboxId,
-      eventType:
-        input.approvalStatus === "APPROVED" ? "DOCTOR_APPROVED" : "DOCTOR_SUSPENDED",
+      eventType,
       sourceEventKey: `DOCTOR_${input.approvalStatus}:${doctor.doctorId}:v${doctor.version + 1}`,
       doctorId: doctor.doctorId,
       doctorUserId: doctor.userId,
@@ -326,11 +369,13 @@ export class DoctorService {
       });
       await this.emitOutboxSafely(approvalOutboxId);
     } else {
-      // Suspend in DynamoDB first so access is immediately revoked regardless of Cognito sync
+      const targetRevokedStatus =
+        input.approvalStatus === "REJECTED" ? "REJECTED" : "SUSPENDED";
+      // Persist revoked/rejected state in DynamoDB first so access is immediately blocked
       await this.deps.doctors.updateApprovalTransaction({
         doctorId: doctor.doctorId,
         userId: doctor.userId,
-        approvalStatus: "SUSPENDED",
+        approvalStatus: targetRevokedStatus,
         expectedVersion: doctor.version,
         nowIso,
         outboxEvent: approvalOutboxEvent,
@@ -356,17 +401,42 @@ export class DoctorService {
         });
       }
 
+      if (this.deps.cognito.globalSignOut) {
+        try {
+          await retryWithBounds(() =>
+            this.deps.cognito.globalSignOut!({
+              username: doctor.email,
+            })
+          );
+        } catch (signOutErr) {
+          cognitoSyncPending = true;
+          await this.deps.doctors.savePendingCognitoSync({
+            doctorId: doctor.doctorId,
+            userId: doctor.userId,
+            email: doctor.email,
+            desiredAction: "GLOBAL_SIGN_OUT",
+            lastError:
+              signOutErr instanceof Error
+                ? signOutErr.message
+                : "Cognito global sign-out failed",
+            nowIso,
+          });
+        }
+      }
+
+      const baseAuditAction =
+        targetRevokedStatus === "REJECTED" ? "DOCTOR_REJECTED" : "DOCTOR_SUSPENDED";
       await this.deps.audit.record({
         actorId: adminUser.userId,
         actorRole: adminUser.role,
         action: cognitoSyncPending
-          ? "DOCTOR_SUSPENDED_COGNITO_SYNC_PENDING"
-          : "DOCTOR_SUSPENDED",
+          ? `${baseAuditAction}_COGNITO_SYNC_PENDING`
+          : baseAuditAction,
         entityType: "DOCTOR",
         entityId: doctor.doctorId,
         before: { approvalStatus: doctor.approvalStatus },
         after: {
-          approvalStatus: "SUSPENDED",
+          approvalStatus: targetRevokedStatus,
           cognitoSyncPending,
           ...(input.reason ? { reason: input.reason } : {}),
         },
@@ -399,6 +469,10 @@ export class DoctorService {
           await this.deps.cognito.addUserToGroup({
             username: task.email,
             group: "DOCTOR",
+          });
+        } else if (task.desiredAction === "GLOBAL_SIGN_OUT") {
+          await this.deps.cognito.globalSignOut?.({
+            username: task.email,
           });
         } else {
           await this.deps.cognito.removeUserFromGroup({
@@ -494,6 +568,14 @@ export class DoctorService {
       endTime: input.endTime,
       nowEpochSeconds: nowEpoch,
     });
+    const sysConfig = await this.deps.users.getSystemConfig();
+    if (validated.durationMinutes > sysConfig.maxSlotDurationMinutes) {
+      throw new AppError(
+        400,
+        "BAD_REQUEST",
+        `Slot duration cannot exceed configured maximum of ${sysConfig.maxSlotDurationMinutes} minutes`
+      );
+    }
 
     for (let attempt = 1; attempt <= MAX_CAS_RETRIES; attempt += 1) {
       // Strongly consistent base-table read (never GSI)
@@ -632,5 +714,146 @@ export class DoctorService {
     });
 
     return { deleted: true, slotId: slot.slotId };
+  }
+
+  async getDoctorProfile(caller: AuthenticatedUser): Promise<DoctorProfileRecord> {
+    return this.requireApprovedDoctor(caller);
+  }
+
+  async updateDoctorProfile(
+    caller: AuthenticatedUser,
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<DoctorProfileRecord> {
+    const doctor = await this.requireApprovedDoctor(caller);
+    const input = updateDoctorProfileSchema.parse(rawBody);
+    const nowIso = this.nowIso();
+
+    await this.deps.doctors.updateDoctorProfileTransaction({
+      doctorId: doctor.doctorId,
+      userId: doctor.userId,
+      name: input.name,
+      specialty: input.specialty,
+      qualifications: input.qualifications,
+      experienceYears: input.experienceYears,
+      consultationFeeInr: input.consultationFeeInr,
+      expectedVersion: doctor.version,
+      nowIso,
+    });
+
+    await this.deps.audit.record({
+      actorId: caller.userId,
+      actorRole: caller.role,
+      action: "DOCTOR_PROFILE_UPDATED",
+      entityType: "DOCTOR",
+      entityId: doctor.doctorId,
+      before: {
+        name: doctor.name,
+        specialty: doctor.specialty,
+        qualifications: doctor.qualifications,
+        experienceYears: doctor.experienceYears,
+        consultationFeeInr: doctor.consultationFeeInr,
+      },
+      after: {
+        name: input.name,
+        specialty: input.specialty,
+        qualifications: input.qualifications,
+        experienceYears: input.experienceYears,
+        consultationFeeInr: input.consultationFeeInr,
+      },
+      ipAddress: meta.ipAddress,
+      requestId: meta.requestId,
+      now: new Date(nowIso),
+    });
+
+    return (await this.deps.doctors.getDoctorById(doctor.doctorId))!;
+  }
+
+  async listAuthorizedPatients(
+    caller: AuthenticatedUser,
+    rawQuery: Record<string, string>
+  ): Promise<{
+    items: DoctorAuthorizedPatientView[];
+    nextCursor?: string;
+    hasMore: boolean;
+  }> {
+    const doctor = await this.requireApprovedDoctor(caller);
+    if (!this.deps.appointments) {
+      throw new AppError(500, "INTERNAL_ERROR", "Appointment repository is not configured");
+    }
+
+    const query = listDoctorPatientsQuerySchema.parse(rawQuery);
+    const patientMap = new Map<string, DoctorAuthorizedPatientView>();
+    let repoCursor: string | undefined;
+
+    for (let page = 0; page < 10; page += 1) {
+      const res = await this.deps.appointments.listAppointments({
+        scope: { kind: "DOCTOR", doctorId: doctor.doctorId },
+        limit: 50,
+        cursor: repoCursor,
+      });
+
+      for (const appt of res.items) {
+        if (appt.doctorId !== doctor.doctorId) {
+          continue;
+        }
+        const existing = patientMap.get(appt.patientId);
+        const apptSortKey = `${appt.date}#${appt.startTime}`;
+        const existingSortKey = existing
+          ? `${existing.latestAppointmentDate}#${existing.latestStartTime}`
+          : "";
+
+        if (!existing) {
+          patientMap.set(appt.patientId, {
+            patientId: appt.patientId,
+            patientName: appt.patientName,
+            appointmentCount: 1,
+            latestAppointmentId: appt.appointmentId,
+            latestAppointmentDate: appt.date,
+            latestStartTime: appt.startTime,
+            latestStatus: appt.status,
+          });
+        } else {
+          existing.appointmentCount += 1;
+          if (apptSortKey >= existingSortKey) {
+            existing.patientName = appt.patientName;
+            existing.latestAppointmentId = appt.appointmentId;
+            existing.latestAppointmentDate = appt.date;
+            existing.latestStartTime = appt.startTime;
+            existing.latestStatus = appt.status;
+          }
+        }
+      }
+
+      if (!res.nextCursor) break;
+      repoCursor = res.nextCursor;
+    }
+
+    let patients = Array.from(patientMap.values()).sort((a, b) =>
+      `${b.latestAppointmentDate}#${b.latestStartTime}`.localeCompare(
+        `${a.latestAppointmentDate}#${a.latestStartTime}`
+      )
+    );
+
+    if (query.q) {
+      const needle = query.q.trim().toLowerCase();
+      patients = patients.filter(
+        (p) =>
+          p.patientName.toLowerCase().includes(needle) ||
+          p.patientId.toLowerCase().includes(needle)
+      );
+    }
+
+    const offset = query.cursor && /^\d+$/.test(query.cursor) ? Number(query.cursor) : 0;
+    const safeOffset = Math.max(0, Math.min(offset, patients.length));
+    const slice = patients.slice(safeOffset, safeOffset + query.limit);
+    const nextOffset = safeOffset + slice.length;
+    const hasMore = nextOffset < patients.length;
+
+    return {
+      items: slice,
+      ...(hasMore ? { nextCursor: String(nextOffset) } : {}),
+      hasMore,
+    };
   }
 }

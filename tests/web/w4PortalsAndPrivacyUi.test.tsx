@@ -10,7 +10,11 @@ import { AuthProvider } from "../../features/auth/hooks/useAuth";
 import { NotificationProvider } from "../../features/notifications/hooks/useNotifications";
 import AdminAppointmentsPage from "../../app/admin/appointments/page";
 import AdminAuditLogsPage from "../../app/admin/audit-logs/page";
+import AdminSettingsPage from "../../app/admin/settings/page";
+import AdminUsersPage from "../../app/admin/users/page";
 import DoctorAppointmentWorkspacePage from "../../app/doctor/appointments/[apptId]/page";
+import DoctorPatientsPage from "../../app/doctor/patients/page";
+import DoctorProfilePage from "../../app/doctor/profile/page";
 import PatientAppointmentDetailPage from "../../app/patient/appointments/[apptId]/page";
 import PatientDoctorsPage from "../../app/patient/doctors/page";
 
@@ -946,5 +950,229 @@ describe("Stage W4 RTL — Shared Primitives, Portals, S3/Razorpay UI & Admin Pr
     await waitFor(() => {
       expect(screen.getByText(/status note must be between 2 and 200 characters/i)).toBeInTheDocument();
     });
+  });
+
+  it("renders Doctor Profile, Doctor Authorized Patients, Admin Users & Roles, and Admin System Settings UI flows", async () => {
+    seedRoleSession("DOCTOR");
+    navMocks.pathname = "/doctor/profile";
+
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      calls.push({ url, method, body });
+
+      if (url.endsWith("/me")) {
+        return jsonResponse(
+          navMocks.pathname.startsWith("/admin")
+            ? meResponseFor("ADMIN")
+            : meResponseFor("DOCTOR")
+        );
+      }
+      if (url.endsWith("/realtime/ws-ticket")) {
+        return jsonResponse({ ticket: "t", expiresInSeconds: 30, wsEndpoint: "" });
+      }
+      if (url.includes("/notifications")) {
+        return jsonResponse({
+          items: [],
+          unreadCount: 0,
+          hasMore: false,
+          pageBudgetExhausted: false,
+          serverTime: "2026-12-06T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/doctor/profile") && method === "GET") {
+        return jsonResponse({
+          doctor: {
+            doctorId: "doc-1",
+            userId: "u-doctor",
+            name: "Dr. Nair",
+            email: "doctor@example.com",
+            specialty: "Cardiology",
+            qualifications: "MBBS, DM",
+            experienceYears: 10,
+            consultationFeeInr: 700,
+            approvalStatus: "APPROVED",
+            version: 1,
+            createdAt: "2026-12-01T00:00:00Z",
+            updatedAt: "2026-12-01T00:00:00Z",
+          },
+        });
+      }
+      if (url.endsWith("/doctor/profile") && method === "PATCH") {
+        return jsonResponse({
+          doctor: {
+            doctorId: "doc-1",
+            userId: "u-doctor",
+            name: body?.name ?? "Dr. Nair",
+            email: "doctor@example.com",
+            specialty: body?.specialty ?? "Cardiology",
+            qualifications: body?.qualifications ?? "MBBS, DM",
+            experienceYears: body?.experienceYears ?? 10,
+            consultationFeeInr: body?.consultationFeeInr ?? 900,
+            approvalStatus: "APPROVED",
+            version: 2,
+            createdAt: "2026-12-01T00:00:00Z",
+            updatedAt: "2026-12-07T00:00:00Z",
+          },
+        });
+      }
+      if (url.includes("/doctor/patients")) {
+        return jsonResponse({
+          items: [
+            {
+              patientId: "pat-1",
+              patientName: "Asha Verma",
+              appointmentCount: 3,
+              latestAppointmentId: "appt-101",
+              latestAppointmentDate: "2026-12-10",
+              latestStartTime: "10:00",
+              latestStatus: "CONFIRMED",
+            },
+          ],
+          hasMore: false,
+        });
+      }
+      if (url.includes("/admin/users") && method === "GET") {
+        return jsonResponse({
+          items: [
+            {
+              userId: "u-pat-1",
+              name: "Asha Verma",
+              email: "asha@example.com",
+              role: "PATIENT",
+              status: "CONFIRMED",
+              emailVerified: true,
+              approvalStatus: "ACTIVE",
+              createdAt: "2026-12-01T00:00:00Z",
+              updatedAt: "2026-12-01T00:00:00Z",
+            },
+          ],
+          hasMore: false,
+        });
+      }
+      if (url.endsWith("/admin/users/u-pat-1/status") && method === "PATCH") {
+        return jsonResponse({
+          userId: "u-pat-1",
+          name: "Asha Verma",
+          email: "asha@example.com",
+          role: "PATIENT",
+          status: "CONFIRMED",
+          emailVerified: true,
+          approvalStatus: "SUSPENDED",
+          createdAt: "2026-12-01T00:00:00Z",
+          updatedAt: "2026-12-07T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/admin/config") && method === "GET") {
+        return jsonResponse({
+          configId: "SYSTEM",
+          clinicName: "CarePortal Clinic",
+          patientSelfRegistrationEnabled: true,
+          doctorSelfRegistrationEnabled: true,
+          defaultConsultationFeeInr: 500,
+          maxSlotDurationMinutes: 120,
+          maintenanceBanner: "",
+          version: 1,
+          updatedAt: "2026-12-01T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/admin/config") && method === "PATCH") {
+        return jsonResponse({
+          configId: "SYSTEM",
+          clinicName: body?.clinicName ?? "CarePortal Prime",
+          patientSelfRegistrationEnabled: body?.patientSelfRegistrationEnabled ?? false,
+          doctorSelfRegistrationEnabled: body?.doctorSelfRegistrationEnabled ?? true,
+          defaultConsultationFeeInr: body?.defaultConsultationFeeInr ?? 500,
+          maxSlotDurationMinutes: body?.maxSlotDurationMinutes ?? 60,
+          maintenanceBanner: body?.maintenanceBanner ?? "",
+          version: 2,
+          updatedAt: "2026-12-07T00:00:00Z",
+        });
+      }
+      return jsonResponse({});
+    });
+
+    // 1. Doctor Profile Page
+    const docProfileRender = render(
+      <AuthProvider>
+        <NotificationProvider>
+          <DoctorProfilePage />
+        </NotificationProvider>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByDisplayValue("Dr. Nair")).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText(/consultation fee/i), {
+      target: { value: "900" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save doctor profile/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/doctor profile updated successfully/i)).toBeInTheDocument();
+    });
+    docProfileRender.unmount();
+
+    // 2. Doctor Authorized Patients Page
+    navMocks.pathname = "/doctor/patients";
+    const docPatientsRender = render(
+      <AuthProvider>
+        <NotificationProvider>
+          <DoctorPatientsPage />
+        </NotificationProvider>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Asha Verma")).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("link", { name: /open latest consultation & reports/i })
+    ).toHaveAttribute("href", "/doctor/appointments/appt-101");
+    docPatientsRender.unmount();
+
+    // 3. Admin Users & Roles Page
+    seedRoleSession("ADMIN");
+    navMocks.pathname = "/admin/users";
+    const adminUsersRender = render(
+      <AuthProvider>
+        <NotificationProvider>
+          <AdminUsersPage />
+        </NotificationProvider>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Asha Verma")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /suspend/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/updated asha verma .* status to suspended/i)).toBeInTheDocument();
+    });
+    adminUsersRender.unmount();
+
+    // 4. Admin System Config Page
+    navMocks.pathname = "/admin/settings";
+    const adminSettingsRender = render(
+      <AuthProvider>
+        <NotificationProvider>
+          <AdminSettingsPage />
+        </NotificationProvider>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByDisplayValue("CarePortal Clinic")).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText(/clinic display name/i), {
+      target: { value: "CarePortal Prime" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save configuration/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/saved system configuration \(version 2\)/i)).toBeInTheDocument();
+    });
+    adminSettingsRender.unmount();
+    expect(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/admin/config"))).toBe(true);
   });
 });

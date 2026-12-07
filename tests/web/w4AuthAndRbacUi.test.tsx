@@ -503,4 +503,287 @@ describe("Stage W4 RTL — Auth Flows & Authoritative RoleGuard UI", () => {
       expect(navMocks.replace).toHaveBeenCalledWith("/doctor/dashboard");
     });
   });
+
+  it("renders dedicated Admin Sign In without public Admin Sign Up and handles DOCTOR_REJECTED restrictions", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/auth/otp/request")) {
+        return jsonResponse({
+          challengeId: "33333333-3333-4333-8333-333333333333",
+          expiresInSeconds: 300,
+          cooldownSeconds: 60,
+          message: "Check your email for an admin login code.",
+        });
+      }
+      if (url.endsWith("/auth/otp/verify")) {
+        return jsonResponse({
+          accessToken: "acc-adm",
+          idToken: "id-adm",
+          refreshToken: "ref-adm",
+          expiresIn: 3600,
+          user: {
+            userId: "u-adm-1",
+            email: "admin@clinic.com",
+            name: "Platform Admin",
+            role: "ADMIN",
+          },
+        });
+      }
+      if (url.endsWith("/me")) {
+        return jsonResponse({
+          userId: "u-adm-1",
+          email: "admin@clinic.com",
+          name: "Platform Admin",
+          role: "ADMIN",
+          emailVerified: true,
+          approvalStatus: "ACTIVE",
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { unmount } = render(
+      <AuthProvider>
+        <LoginOtpForm portal="admin" />
+      </AuthProvider>
+    );
+
+    expect(screen.getByText("Admin Sign In")).toBeInTheDocument();
+    expect(
+      screen.getByText(/public administrator registration is disabled/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: /register an account/i })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: /register as a doctor/i })
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/email address/i), {
+      target: { value: "admin@clinic.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /send login otp/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/6-digit verification otp/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/6-digit verification otp/i), {
+      target: { value: "112233" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /verify & sign in/i }));
+
+    await waitFor(() => {
+      expect(navMocks.replace).toHaveBeenCalledWith("/admin/dashboard");
+    });
+    unmount();
+
+    // Clean session and verify DOCTOR_REJECTED displays rejected restriction card
+    getDefaultSessionManager().clearSession("manual");
+    getDefaultSessionManager().setLoginSession({
+      accessToken: "acc-rej",
+      idToken: "id-rej",
+      refreshToken: "ref-rej",
+      expiresIn: 3600,
+      user: {
+        userId: "u-doc-rej",
+        email: "rej@clinic.com",
+        name: "Rejected Doc",
+        role: "DOCTOR",
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse(
+        {
+          error: {
+            code: "FORBIDDEN",
+            message: "Doctor application was rejected by Admin",
+            details: {
+              reason: "DOCTOR_REJECTED",
+              approvalStatus: "REJECTED",
+            },
+          },
+        },
+        403
+      )
+    );
+
+    render(
+      <AuthProvider>
+        <RoleGuard allowedRoles={["DOCTOR"]}>
+          <div>Protected Doctor Area</div>
+        </RoleGuard>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Doctor Application Rejected")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Protected Doctor Area")).not.toBeInTheDocument();
+  });
+
+  it("re-syncs authoritative /me profile after silent refresh and enforces role changes or suspension immediately", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    // 1. Initial mount hydrates as PATIENT
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        userId: "u-pat-sync",
+        email: "patsync@clinic.com",
+        name: "Pat Sync",
+        role: "PATIENT",
+        emailVerified: true,
+        approvalStatus: "ACTIVE",
+      })
+    );
+
+    // Seed an expiring session so getValidAccessToken triggers /auth/refresh
+    const mgr = getDefaultSessionManager();
+    mgr.setLoginSession({
+      accessToken: "acc-initial",
+      idToken: "id-initial",
+      refreshToken: "ref-sync",
+      expiresIn: 3600,
+      user: {
+        userId: "u-pat-sync",
+        email: "patsync@clinic.com",
+        name: "Pat Sync",
+        role: "PATIENT",
+      },
+    });
+
+    const { unmount } = render(
+      <AuthProvider>
+        <RoleGuard allowedRoles={["PATIENT"]}>
+          <div>Patient Portal Body</div>
+        </RoleGuard>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Patient Portal Body")).toBeInTheDocument();
+    });
+
+    // Force token near expiry without replacing session user, then trigger silent refresh
+    mgr.setLoginSession({
+      accessToken: "acc-expiring",
+      idToken: "id-expiring",
+      refreshToken: "ref-sync",
+      expiresIn: 10,
+      user: {
+        userId: "u-pat-sync",
+        email: "patsync@clinic.com",
+        name: "Pat Sync",
+        role: "PATIENT",
+      },
+    });
+
+    // Next calls: POST /auth/refresh -> updated tokens, then automatic GET /me -> role promoted to DOCTOR
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          accessToken: "acc-refreshed-1",
+          idToken: "id-refreshed-1",
+          expiresIn: 3600,
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          userId: "u-pat-sync",
+          email: "patsync@clinic.com",
+          name: "Pat Sync",
+          role: "DOCTOR",
+          emailVerified: true,
+          approvalStatus: "APPROVED",
+          doctorId: "doc-sync-1",
+        })
+      );
+
+    await mgr.getValidAccessToken();
+
+    await waitFor(() => {
+      expect(screen.getByText("Role Access Denied")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Patient Portal Body")).not.toBeInTheDocument();
+    unmount();
+
+    // 2. Subsequent silent refresh whose /me returns 403 ACCOUNT_SUSPENDED clears session and blocks UI
+    mgr.clearSession("manual");
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        userId: "u-pat-sync",
+        email: "patsync@clinic.com",
+        name: "Pat Sync",
+        role: "PATIENT",
+        emailVerified: true,
+        approvalStatus: "ACTIVE",
+      })
+    );
+    mgr.setLoginSession({
+      accessToken: "acc-susp-1",
+      idToken: "id-susp-1",
+      refreshToken: "ref-susp-1",
+      expiresIn: 3600,
+      user: {
+        userId: "u-pat-sync",
+        email: "patsync@clinic.com",
+        name: "Pat Sync",
+        role: "PATIENT",
+      },
+    });
+
+    render(
+      <AuthProvider>
+        <RoleGuard allowedRoles={["PATIENT"]}>
+          <div>Patient Portal Body</div>
+        </RoleGuard>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Patient Portal Body")).toBeInTheDocument();
+    });
+
+    mgr.setLoginSession({
+      accessToken: "acc-susp-expiring",
+      idToken: "id-susp-expiring",
+      refreshToken: "ref-susp-1",
+      expiresIn: 10,
+      user: {
+        userId: "u-pat-sync",
+        email: "patsync@clinic.com",
+        name: "Pat Sync",
+        role: "PATIENT",
+      },
+    });
+
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          accessToken: "acc-susp-refreshed",
+          idToken: "id-susp-refreshed",
+          expiresIn: 3600,
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: "FORBIDDEN",
+              message: "Account is suspended",
+              details: {
+                reason: "ACCOUNT_SUSPENDED",
+                approvalStatus: "SUSPENDED",
+              },
+            },
+          },
+          403
+        )
+      );
+
+    await mgr.getValidAccessToken();
+
+    await waitFor(() => {
+      expect(screen.getByText("Account Suspended")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Patient Portal Body")).not.toBeInTheDocument();
+  });
 });

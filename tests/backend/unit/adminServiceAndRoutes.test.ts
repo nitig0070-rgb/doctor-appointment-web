@@ -1,14 +1,19 @@
 import type { APIGatewayProxyEvent } from "aws-lambda";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createAdminRoutes } from "../../../backend/src/handlers/adminRoutes.js";
+import { createAuthRoutes } from "../../../backend/src/handlers/authRoutes.js";
 import { createApiRouter } from "../../../backend/src/middleware/http.js";
 import type { JwtVerifier } from "../../../backend/src/middleware/auth.js";
+import { RateLimiter } from "../../../backend/src/middleware/rateLimit.js";
 import { AppointmentRepository } from "../../../backend/src/repositories/appointmentRepository.js";
 import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
 import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
+import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
 import { AdminService } from "../../../backend/src/services/adminService.js";
+import { AuthService } from "../../../backend/src/services/authService.js";
 import type { AuthenticatedUser } from "../../../backend/src/types/common.js";
 import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
+import { LocalCognitoTestHarness } from "../helpers/mockCognitoAndEmail.js";
 
 const adminCaller: AuthenticatedUser = {
   userId: "usr_admin_1",
@@ -92,15 +97,33 @@ describe("AdminService & Admin Routes Unit Tests", () => {
   let db: InMemoryDynamoDbAdapter;
   let appointments: AppointmentRepository;
   let audit: AuditRepository;
+  let users: UserRepository;
   let clockEpoch: number;
   let adminService: AdminService;
   let router: ReturnType<typeof createApiRouter>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     db = new InMemoryDynamoDbAdapter();
     const doctors = new DoctorRepository(db);
     appointments = new AppointmentRepository(db, doctors);
     audit = new AuditRepository(db);
+    users = new UserRepository(db);
+    for (const caller of [
+      { ...adminCaller, approvalStatus: "ACTIVE" as const },
+      { ...patientCaller, approvalStatus: "ACTIVE" as const },
+      { ...doctorCaller, approvalStatus: "APPROVED" as const },
+    ]) {
+      await users.createUserProfile({
+        userId: caller.userId,
+        name: caller.userId,
+        email: caller.email,
+        role: caller.role,
+        status: "CONFIRMED",
+        emailVerified: true,
+        approvalStatus: caller.approvalStatus,
+        ...(caller.doctorId ? { doctorId: caller.doctorId } : {}),
+      });
+    }
     // 2026-12-09T20:00:00Z == 2026-12-10 01:30:00 IST (cross-day IST boundary!)
     clockEpoch = Math.floor(new Date("2026-12-09T20:00:00Z").getTime() / 1000);
     adminService = new AdminService({
@@ -111,6 +134,7 @@ describe("AdminService & Admin Routes Unit Tests", () => {
     router = createApiRouter({
       routes: createAdminRoutes(adminService),
       jwtVerifier: testVerifier,
+      users,
       corsOrigin: "http://localhost:3000",
     });
   });
@@ -394,5 +418,546 @@ describe("AdminService & Admin Routes Unit Tests", () => {
     expect(entityRes.statusCode).toBe(200);
     expect(JSON.parse(entityRes.body).items).toHaveLength(1);
     expect(JSON.parse(entityRes.body).items[0].action).toBe("PRESCRIPTION_CREATED");
+  });
+});
+
+function makeJsonEvent(params: {
+  method: "GET" | "POST" | "PATCH";
+  path: string;
+  token?: string;
+  body?: unknown;
+  query?: Record<string, string>;
+}): APIGatewayProxyEvent {
+  return {
+    ...makeEvent({ path: params.path, token: params.token, query: params.query }),
+    httpMethod: params.method,
+    body: params.body === undefined ? null : JSON.stringify(params.body),
+    requestContext: {
+      ...makeEvent({ path: params.path }).requestContext,
+      httpMethod: params.method,
+    },
+  };
+}
+
+describe("Admin Governance — User Accounts, Roles & System Config RBAC", () => {
+  it("manages user accounts, enforces role promotion invariants & self-lockout protection, and gates registration via system config", async () => {
+    const db = new InMemoryDynamoDbAdapter();
+    const doctors = new DoctorRepository(db);
+    const appointments = new AppointmentRepository(db, doctors);
+    const audit = new AuditRepository(db);
+    const users = new UserRepository(db);
+    const cognito = new LocalCognitoTestHarness(
+      "local-test-only-hmac-secret-at-least-32-bytes"
+    );
+    const rateLimiter = new RateLimiter(db);
+    const clockEpoch = Math.floor(new Date("2026-12-10T10:00:00Z").getTime() / 1000);
+
+    const adminService = new AdminService({
+      appointments,
+      audit,
+      users,
+      doctors,
+      cognito,
+      nowSeconds: () => clockEpoch,
+    });
+    const authService = new AuthService({
+      users,
+      doctors,
+      cognito,
+      audit,
+      rateLimiter,
+      jwtVerifier: testVerifier,
+      sessionEncryptionKey: "test-session-encryption-secret-min-32b",
+      nowSeconds: () => clockEpoch,
+    });
+    const router = createApiRouter({
+      routes: [...createAdminRoutes(adminService), ...createAuthRoutes(authService)],
+      jwtVerifier: testVerifier,
+      users,
+      corsOrigin: "http://localhost:3000",
+    });
+
+    await users.createUserProfile({
+      userId: "usr_admin_1",
+      name: "Platform Admin",
+      email: "admin@example.com",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    await users.createUserProfile({
+      userId: "usr_patient_1",
+      name: "Asha Patient",
+      email: "patient@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "usr_patient_1",
+      email: "patient@example.com",
+      name: "Asha Patient",
+      groups: ["PATIENT"],
+    });
+
+    // Non-admin roles strictly get 403 on all user & config governance routes
+    for (const tok of ["tok-patient", "tok-doctor"]) {
+      expect(
+        (await router(makeJsonEvent({ method: "GET", path: "/admin/users", token: tok })))
+          .statusCode
+      ).toBe(403);
+      expect(
+        (
+          await router(
+            makeJsonEvent({
+              method: "PATCH",
+              path: "/admin/users/usr_patient_1/status",
+              token: tok,
+              body: { approvalStatus: "SUSPENDED" },
+            })
+          )
+        ).statusCode
+      ).toBe(403);
+      expect(
+        (
+          await router(
+            makeJsonEvent({
+              method: "PATCH",
+              path: "/admin/users/usr_patient_1/role",
+              token: tok,
+              body: { role: "ADMIN" },
+            })
+          )
+        ).statusCode
+      ).toBe(403);
+      expect(
+        (await router(makeJsonEvent({ method: "GET", path: "/admin/config", token: tok })))
+          .statusCode
+      ).toBe(403);
+    }
+
+    // List & filter users
+    const listAll = await router(
+      makeJsonEvent({ method: "GET", path: "/admin/users", token: "tok-admin" })
+    );
+    expect(listAll.statusCode).toBe(200);
+    expect(JSON.parse(listAll.body).items).toHaveLength(2);
+    expect(JSON.parse(listAll.body).items[0].PK).toBeUndefined();
+
+    // Prevent self-suspension & self-demotion
+    expect(
+      (
+        await router(
+          makeJsonEvent({
+            method: "PATCH",
+            path: "/admin/users/usr_admin_1/status",
+            token: "tok-admin",
+            body: { approvalStatus: "SUSPENDED" },
+          })
+        )
+      ).statusCode
+    ).toBe(409);
+    expect(
+      (
+        await router(
+          makeJsonEvent({
+            method: "PATCH",
+            path: "/admin/users/usr_admin_1/role",
+            token: "tok-admin",
+            body: { role: "PATIENT" },
+          })
+        )
+      ).statusCode
+    ).toBe(409);
+
+    // Suspend & activate patient
+    const suspendPat = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_patient_1/status",
+        token: "tok-admin",
+        body: { approvalStatus: "SUSPENDED", reason: "Policy review" },
+      })
+    );
+    expect(suspendPat.statusCode).toBe(200);
+    expect(JSON.parse(suspendPat.body).approvalStatus).toBe("SUSPENDED");
+
+    const activatePat = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_patient_1/status",
+        token: "tok-admin",
+        body: { approvalStatus: "ACTIVE" },
+      })
+    );
+    expect(activatePat.statusCode).toBe(200);
+    expect(JSON.parse(activatePat.body).approvalStatus).toBe("ACTIVE");
+
+    // Promote patient -> DOCTOR requires doctorProfile; succeeds when supplied
+    const missingDocFields = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_patient_1/role",
+        token: "tok-admin",
+        body: { role: "DOCTOR" },
+      })
+    );
+    expect(missingDocFields.statusCode).toBe(400);
+
+    const promoteDoc = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_patient_1/role",
+        token: "tok-admin",
+        body: {
+          role: "DOCTOR",
+          doctorProfile: {
+            specialty: "Dermatology",
+            qualifications: "MBBS, DDVL",
+            experienceYears: 6,
+            consultationFeeInr: 650,
+          },
+        },
+      })
+    );
+    expect(promoteDoc.statusCode).toBe(200);
+    const promoted = JSON.parse(promoteDoc.body);
+    expect(promoted.role).toBe("DOCTOR");
+    expect(promoted.approvalStatus).toBe("APPROVED");
+    expect(promoted.doctorId).toBeTruthy();
+    expect(cognito.users.get("patient@example.com")?.groups).toContain("DOCTOR");
+
+    // Demote back to PATIENT suspends doctor directory profile cleanly
+    const demotePat = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_patient_1/role",
+        token: "tok-admin",
+        body: { role: "PATIENT" },
+      })
+    );
+    expect(demotePat.statusCode).toBe(200);
+    expect(JSON.parse(demotePat.body).role).toBe("PATIENT");
+    const docRecord = await doctors.getDoctorById(promoted.doctorId);
+    expect(docRecord?.approvalStatus).toBe("SUSPENDED");
+
+    // System Config GET, PATCH (with CAS), and registration toggle enforcement
+    const cfgGet = await router(
+      makeJsonEvent({ method: "GET", path: "/admin/config", token: "tok-admin" })
+    );
+    expect(cfgGet.statusCode).toBe(200);
+    expect(JSON.parse(cfgGet.body).version).toBe(0);
+
+    const cfgPatch = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/config",
+        token: "tok-admin",
+        body: {
+          clinicName: "CarePortal Central",
+          patientSelfRegistrationEnabled: false,
+          doctorSelfRegistrationEnabled: false,
+          defaultConsultationFeeInr: 800,
+          maxSlotDurationMinutes: 45,
+          maintenanceBanner: "Scheduled Sunday maintenance",
+          expectedVersion: 0,
+        },
+      })
+    );
+    expect(cfgPatch.statusCode).toBe(200);
+    expect(JSON.parse(cfgPatch.body).version).toBe(1);
+
+    // Stale CAS version returns 409 CONFLICT
+    expect(
+      (
+        await router(
+          makeJsonEvent({
+            method: "PATCH",
+            path: "/admin/config",
+            token: "tok-admin",
+            body: {
+              clinicName: "CarePortal Stale",
+              patientSelfRegistrationEnabled: true,
+              doctorSelfRegistrationEnabled: true,
+              defaultConsultationFeeInr: 800,
+              maxSlotDurationMinutes: 45,
+              maintenanceBanner: "",
+              expectedVersion: 0,
+            },
+          })
+        )
+      ).statusCode
+    ).toBe(409);
+
+    // Public registrations blocked when toggled off in system config
+    const patRegBlocked = await router(
+      makeJsonEvent({
+        method: "POST",
+        path: "/auth/register",
+        body: { name: "New Patient", email: "newpat@example.com" },
+      })
+    );
+    expect(patRegBlocked.statusCode).toBe(403);
+    const docRegBlocked = await router(
+      makeJsonEvent({
+        method: "POST",
+        path: "/auth/doctor/register",
+        body: {
+          name: "New Doc",
+          email: "newdoc@example.com",
+          specialty: "General Medicine",
+          qualifications: "MBBS",
+          experienceYears: 4,
+          consultationFeeInr: 500,
+        },
+      })
+    );
+    expect(docRegBlocked.statusCode).toBe(403);
+  });
+
+  it("immediately rejects stale JWTs and revokes Cognito refresh tokens on role reassignment and user suspension", async () => {
+    const db = new InMemoryDynamoDbAdapter();
+    const doctors = new DoctorRepository(db);
+    const appointments = new AppointmentRepository(db, doctors);
+    const audit = new AuditRepository(db);
+    const users = new UserRepository(db);
+    const cognito = new LocalCognitoTestHarness(
+      "local-test-only-hmac-secret-at-least-32-bytes"
+    );
+    const rateLimiter = new RateLimiter(db);
+    let clockEpoch = Math.floor(new Date("2026-12-10T10:00:00Z").getTime() / 1000);
+
+    const adminService = new AdminService({
+      appointments,
+      audit,
+      users,
+      doctors,
+      cognito,
+      nowSeconds: () => clockEpoch,
+    });
+    const authService = new AuthService({
+      users,
+      doctors,
+      cognito,
+      audit,
+      rateLimiter,
+      jwtVerifier: cognito,
+      sessionEncryptionKey: "test-session-encryption-secret-min-32b",
+      nowSeconds: () => clockEpoch,
+    });
+    const router = createApiRouter({
+      routes: [...createAdminRoutes(adminService), ...createAuthRoutes(authService)],
+      jwtVerifier: cognito,
+      users,
+      corsOrigin: "http://localhost:3000",
+    });
+
+    await users.createUserProfile({
+      userId: "usr_admin_1",
+      name: "Primary Admin",
+      email: "admin1@example.com",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "usr_admin_1",
+      email: "admin1@example.com",
+      name: "Primary Admin",
+      groups: ["ADMIN"],
+    });
+    cognito.tokens.set("tok-admin-1", {
+      sub: "usr_admin_1",
+      email: "admin1@example.com",
+      groups: ["ADMIN"],
+    });
+
+    await users.createUserProfile({
+      userId: "usr_admin_2",
+      name: "Secondary Admin",
+      email: "admin2@example.com",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "usr_admin_2",
+      email: "admin2@example.com",
+      name: "Secondary Admin",
+      groups: ["ADMIN"],
+    });
+
+    await users.createUserProfile({
+      userId: "usr_pat_2",
+      name: "Patient Two",
+      email: "pat2@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "usr_pat_2",
+      email: "pat2@example.com",
+      name: "Patient Two",
+      groups: ["PATIENT"],
+    });
+
+    // Helper for OTP login against Cognito harness
+    const loginOtp = async (email: string) => {
+      const reqRes = await router(
+        makeJsonEvent({ method: "POST", path: "/auth/otp/request", body: { email } })
+      );
+      expect(reqRes.statusCode).toBe(200);
+      const { challengeId } = JSON.parse(reqRes.body) as { challengeId: string };
+      const otp = cognito.emailProvider.extractLatestOtp(email)!;
+      const verRes = await router(
+        makeJsonEvent({
+          method: "POST",
+          path: "/auth/otp/verify",
+          body: { challengeId, email, otp },
+        })
+      );
+      expect(verRes.statusCode).toBe(200);
+      return JSON.parse(verRes.body) as {
+        accessToken: string;
+        refreshToken: string;
+        user: { role: string };
+      };
+    };
+
+    const admin2Session = await loginOtp("admin2@example.com");
+    const pat2Session = await loginOtp("pat2@example.com");
+
+    // Admin2 currently succeeds on /admin/users and /me
+    expect(
+      (
+        await router(
+          makeJsonEvent({
+            method: "GET",
+            path: "/admin/users",
+            token: admin2Session.accessToken,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
+    expect(
+      (
+        await router(
+          makeJsonEvent({
+            method: "GET",
+            path: "/me",
+            token: admin2Session.accessToken,
+          })
+        )
+      ).statusCode
+    ).toBe(200);
+
+    // Primary Admin demotes Admin2 -> PATIENT
+    const demoteRes = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_admin_2/role",
+        token: "tok-admin-1",
+        body: { role: "PATIENT" },
+      })
+    );
+    expect(demoteRes.statusCode).toBe(200);
+
+    // 1. Stale ADMIN JWT is immediately rejected on BOTH /admin/users and /me with 403 ROLE_CHANGED
+    const staleAdminRouteRes = await router(
+      makeJsonEvent({
+        method: "GET",
+        path: "/admin/users",
+        token: admin2Session.accessToken,
+      })
+    );
+    expect(staleAdminRouteRes.statusCode).toBe(403);
+    expect(JSON.parse(staleAdminRouteRes.body).error.details?.reason).toBe("ROLE_CHANGED");
+
+    const staleMeRes = await router(
+      makeJsonEvent({
+        method: "GET",
+        path: "/me",
+        token: admin2Session.accessToken,
+      })
+    );
+    expect(staleMeRes.statusCode).toBe(403);
+    expect(JSON.parse(staleMeRes.body).error.details?.reason).toBe("ROLE_CHANGED");
+
+    // 2. Old refresh token was revoked via Cognito globalSignOut -> 401 on POST /auth/refresh
+    const revokedRefreshRes = await router(
+      makeJsonEvent({
+        method: "POST",
+        path: "/auth/refresh",
+        body: { refreshToken: admin2Session.refreshToken },
+      })
+    );
+    expect(revokedRefreshRes.statusCode).toBe(401);
+
+    // 3. Even if Cognito group removal lags behind and a refresh token emits an ADMIN group claim,
+    // AuthService.refreshSession validates DynamoDB USER# and blocks with 403 ROLE_CHANGED
+    cognito.users.get("admin2@example.com")!.groups = ["ADMIN"];
+    cognito.refreshStore.set("rtk-lagging-admin2", "admin2@example.com");
+    const lagRefreshRes = await router(
+      makeJsonEvent({
+        method: "POST",
+        path: "/auth/refresh",
+        body: { refreshToken: "rtk-lagging-admin2" },
+      })
+    );
+    expect(lagRefreshRes.statusCode).toBe(403);
+    expect(JSON.parse(lagRefreshRes.body).error.details?.reason).toBe("ROLE_CHANGED");
+    cognito.users.get("admin2@example.com")!.groups = ["PATIENT"];
+
+    // 4. Fresh OTP sign-in works with reassigned PATIENT role and stays blocked from /admin/users
+    clockEpoch += 65;
+    const demotedFresh = await loginOtp("admin2@example.com");
+    expect(demotedFresh.user.role).toBe("PATIENT");
+    expect(
+      (
+        await router(
+          makeJsonEvent({
+            method: "GET",
+            path: "/admin/users",
+            token: demotedFresh.accessToken,
+          })
+        )
+      ).statusCode
+    ).toBe(403);
+
+    // 5. Primary Admin suspends Patient Two -> stale token fails /me (403) and refresh token fails (401)
+    const suspendRes = await router(
+      makeJsonEvent({
+        method: "PATCH",
+        path: "/admin/users/usr_pat_2/status",
+        token: "tok-admin-1",
+        body: { approvalStatus: "SUSPENDED", reason: "Abuse review" },
+      })
+    );
+    expect(suspendRes.statusCode).toBe(200);
+
+    const patStaleMe = await router(
+      makeJsonEvent({
+        method: "GET",
+        path: "/me",
+        token: pat2Session.accessToken,
+      })
+    );
+    expect(patStaleMe.statusCode).toBe(403);
+    expect(JSON.parse(patStaleMe.body).error.details?.reason).toBe("ACCOUNT_SUSPENDED");
+
+    const patRevokedRefresh = await router(
+      makeJsonEvent({
+        method: "POST",
+        path: "/auth/refresh",
+        body: { refreshToken: pat2Session.refreshToken },
+      })
+    );
+    expect(patRevokedRefresh.statusCode).toBe(401);
   });
 });

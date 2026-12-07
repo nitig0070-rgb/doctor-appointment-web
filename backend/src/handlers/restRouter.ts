@@ -47,6 +47,7 @@ export interface RestRouterDependencies {
   paymentService: PaymentService;
   notificationService?: NotificationService;
   adminService?: AdminService;
+  users?: UserRepository;
   jwtVerifier: JwtVerifier;
   corsOrigin: string;
 }
@@ -83,6 +84,7 @@ export function createRestRouter(deps: RestRouterDependencies) {
     routes: buildRestRoutes(deps),
     jwtVerifier: deps.jwtVerifier,
     corsOrigin: deps.corsOrigin,
+    users: deps.users,
   });
 }
 
@@ -124,6 +126,11 @@ async function createDefaultDependencies(
     await notificationService.processOutboxEvent(outboxId);
   };
 
+  const jwtVerifier = createCognitoJwtVerifier({
+    userPoolId: config.COGNITO_USER_POOL_ID,
+    clientId: config.COGNITO_CLIENT_ID,
+  });
+
   const authService = new AuthService({
     users,
     doctors,
@@ -131,12 +138,14 @@ async function createDefaultDependencies(
     audit,
     rateLimiter,
     sessionEncryptionKey: secrets.sessionEncryptionKey ?? config.SESSION_ENCRYPTION_KEY,
+    jwtVerifier,
   });
   const doctorService = new DoctorService({
     doctors,
     users,
     cognito,
     audit,
+    appointments,
     onNotificationOutboxCreated: emitOutbox,
   });
   const wsPublisher = config.WEBSOCKET_ENDPOINT
@@ -205,11 +214,10 @@ async function createDefaultDependencies(
   const adminService = new AdminService({
     appointments,
     audit,
-  });
-
-  const jwtVerifier = createCognitoJwtVerifier({
-    userPoolId: config.COGNITO_USER_POOL_ID,
-    clientId: config.COGNITO_CLIENT_ID,
+    users,
+    doctors,
+    cognito,
+    notificationService,
   });
 
   return {
@@ -221,6 +229,7 @@ async function createDefaultDependencies(
     paymentService,
     notificationService,
     adminService,
+    users,
     jwtVerifier,
     corsOrigin: config.ALLOWED_CORS_ORIGIN,
   };

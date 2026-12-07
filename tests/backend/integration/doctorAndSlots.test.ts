@@ -2,6 +2,7 @@ import type { APIGatewayProxyEvent } from "aws-lambda";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createDoctorRoutes } from "../../../backend/src/handlers/doctorRoutes.js";
 import { createApiRouter } from "../../../backend/src/middleware/http.js";
+import { AppointmentRepository } from "../../../backend/src/repositories/appointmentRepository.js";
 import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
 import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
 import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
@@ -71,6 +72,7 @@ describe("Doctors, Admin Approval & Availability Slots Integration", () => {
   let cognito: LocalCognitoTestHarness;
   let users: UserRepository;
   let doctors: DoctorRepository;
+  let appointments: AppointmentRepository;
   let audit: AuditRepository;
   let doctorService: DoctorService;
   let router: ReturnType<typeof createApiRouter>;
@@ -82,6 +84,7 @@ describe("Doctors, Admin Approval & Availability Slots Integration", () => {
     cognito = new LocalCognitoTestHarness(TEST_HMAC_SECRET);
     users = new UserRepository(db);
     doctors = new DoctorRepository(db);
+    appointments = new AppointmentRepository(db, doctors);
     audit = new AuditRepository(db);
     clockEpoch = Math.floor(Date.UTC(2026, 11, 10, 3, 30, 0) / 1000);
 
@@ -90,12 +93,14 @@ describe("Doctors, Admin Approval & Availability Slots Integration", () => {
       users,
       cognito,
       audit,
+      appointments,
       nowSeconds: () => clockEpoch,
     });
 
     router = createApiRouter({
       routes: createDoctorRoutes(doctorService),
       jwtVerifier: cognito,
+      users,
       corsOrigin: "http://localhost:3000",
     });
 
@@ -104,6 +109,15 @@ describe("Doctors, Admin Approval & Availability Slots Integration", () => {
       sub: "admin-1",
       email: "admin@example.com",
       groups: ["ADMIN"],
+    });
+    await users.createUserProfile({
+      userId: "admin-1",
+      name: "Platform Admin",
+      email: "admin@example.com",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
     });
     await users.createUserProfile({
       userId: "patient-1",
@@ -576,5 +590,211 @@ describe("Doctors, Admin Approval & Availability Slots Integration", () => {
       })
     );
     expect(xssRes.statusCode).toBe(400);
+  });
+
+  it("supports approved doctor profile GET/PATCH, authorized patients cross-doctor isolation, REJECTED doctors, and maxSlotDurationMinutes config", async () => {
+    // Onboard & approve 2 doctors + 1 pending doctor to reject
+    const d1 = JSON.parse(
+      (
+        await router(
+          makeReq("POST", "/admin/doctors", "admin-tok", {
+            name: "Dr. Meera Iyer",
+            email: "meera@clinic.example.com",
+            specialty: "Cardiology",
+            qualifications: "MBBS, DM",
+            experienceYears: 10,
+            consultationFeeInr: 900,
+          })
+        )
+      ).body
+    ).doctor;
+    const d2 = JSON.parse(
+      (
+        await router(
+          makeReq("POST", "/admin/doctors", "admin-tok", {
+            name: "Dr. Vikram Joshi",
+            email: "vikram@clinic.example.com",
+            specialty: "Orthopedics",
+            qualifications: "MS Ortho",
+            experienceYears: 8,
+            consultationFeeInr: 700,
+          })
+        )
+      ).body
+    ).doctor;
+    const dPendingReject = JSON.parse(
+      (
+        await router(
+          makeReq("POST", "/admin/doctors", "admin-tok", {
+            name: "Dr. Pending Reject",
+            email: "rejectme@clinic.example.com",
+            specialty: "General Medicine",
+            qualifications: "MBBS",
+            experienceYears: 2,
+            consultationFeeInr: 300,
+          })
+        )
+      ).body
+    ).doctor;
+
+    await router(
+      makeReq("PATCH", `/admin/doctors/${d1.doctorId}/approval`, "admin-tok", {
+        approvalStatus: "APPROVED",
+      })
+    );
+    await router(
+      makeReq("PATCH", `/admin/doctors/${d2.doctorId}/approval`, "admin-tok", {
+        approvalStatus: "APPROVED",
+      })
+    );
+    const rejRes = await router(
+      makeReq("PATCH", `/admin/doctors/${dPendingReject.doctorId}/approval`, "admin-tok", {
+        approvalStatus: "REJECTED",
+        reason: "Incomplete registration certificate",
+      })
+    );
+    expect(rejRes.statusCode).toBe(200);
+    expect(JSON.parse(rejRes.body).approvalStatus).toBe("REJECTED");
+
+    cognito.tokens.set("d1-tok", {
+      sub: d1.userId,
+      email: d1.email,
+      groups: ["DOCTOR"],
+      doctorId: d1.doctorId,
+    });
+    cognito.tokens.set("rej-tok", {
+      sub: dPendingReject.userId,
+      email: dPendingReject.email,
+      groups: ["DOCTOR"],
+      doctorId: dPendingReject.doctorId,
+    });
+
+    // Rejected doctor and Patient/Admin cannot access doctor profile or patients endpoints
+    expect((await router(makeReq("GET", "/doctor/profile", "rej-tok"))).statusCode).toBe(403);
+    expect((await router(makeReq("GET", "/doctor/profile", "patient-tok"))).statusCode).toBe(403);
+    expect((await router(makeReq("GET", "/doctor/patients", "patient-tok"))).statusCode).toBe(403);
+    expect((await router(makeReq("GET", "/doctor/patients", "admin-tok"))).statusCode).toBe(403);
+
+    // Approved doctor gets and updates own profile atomically
+    const getProf = await router(makeReq("GET", "/doctor/profile", "d1-tok"));
+    expect(getProf.statusCode).toBe(200);
+    expect(JSON.parse(getProf.body).doctor.specialty).toBe("Cardiology");
+
+    const patchProf = await router(
+      makeReq("PATCH", "/doctor/profile", "d1-tok", {
+        name: "Dr. Meera S. Iyer",
+        specialty: "Interventional Cardiology",
+        qualifications: "MBBS, MD, DM",
+        experienceYears: 12,
+        consultationFeeInr: 1100,
+      })
+    );
+    expect(patchProf.statusCode).toBe(200);
+    const updatedDoc = JSON.parse(patchProf.body).doctor;
+    expect(updatedDoc.name).toBe("Dr. Meera S. Iyer");
+    expect(updatedDoc.consultationFeeInr).toBe(1100);
+    const updatedUser = await users.getByUserId(d1.userId);
+    expect(updatedUser?.name).toBe("Dr. Meera S. Iyer");
+
+    // Seed appointments across d1 (2 patients) and d2 (1 distinct patient)
+    await db.put({
+      item: {
+        PK: `DOCTOR#${d1.doctorId}`,
+        SK: "APPT#2026-12-12#10:00#appt-d1-p1",
+        appointmentId: "appt-d1-p1",
+        patientId: "patient-1",
+        patientName: "Asha Verma",
+        doctorId: d1.doctorId,
+        doctorName: updatedDoc.name,
+        specialty: updatedDoc.specialty,
+        date: "2026-12-12",
+        startTime: "10:00",
+        endTime: "10:30",
+        status: "CONFIRMED",
+        paymentStatus: "PAID",
+        searchText: "asha verma",
+        version: 1,
+        createdAt: "2026-12-10T04:00:00Z",
+        updatedAt: "2026-12-10T04:00:00Z",
+      },
+    });
+    await db.put({
+      item: {
+        PK: `DOCTOR#${d1.doctorId}`,
+        SK: "APPT#2026-12-13#11:00#appt-d1-p2",
+        appointmentId: "appt-d1-p2",
+        patientId: "patient-2",
+        patientName: "Rohan Sharma",
+        doctorId: d1.doctorId,
+        doctorName: updatedDoc.name,
+        specialty: updatedDoc.specialty,
+        date: "2026-12-13",
+        startTime: "11:00",
+        endTime: "11:30",
+        status: "PENDING",
+        paymentStatus: "UNPAID",
+        searchText: "rohan sharma",
+        version: 1,
+        createdAt: "2026-12-10T04:00:00Z",
+        updatedAt: "2026-12-10T04:00:00Z",
+      },
+    });
+    await db.put({
+      item: {
+        PK: `DOCTOR#${d2.doctorId}`,
+        SK: "APPT#2026-12-13#12:00#appt-d2-p3",
+        appointmentId: "appt-d2-p3",
+        patientId: "patient-3",
+        patientName: "Secret Ortho Patient",
+        doctorId: d2.doctorId,
+        doctorName: d2.name,
+        specialty: d2.specialty,
+        date: "2026-12-13",
+        startTime: "12:00",
+        endTime: "12:30",
+        status: "CONFIRMED",
+        paymentStatus: "PAID",
+        searchText: "secret ortho patient",
+        version: 1,
+        createdAt: "2026-12-10T04:00:00Z",
+        updatedAt: "2026-12-10T04:00:00Z",
+      },
+    });
+
+    // Doctor 1 sees ONLY patient-1 & patient-2, never patient-3 from Doctor 2
+    const patRes = await router(makeReq("GET", "/doctor/patients", "d1-tok"));
+    expect(patRes.statusCode).toBe(200);
+    const patBody = JSON.parse(patRes.body);
+    expect(patBody.items).toHaveLength(2);
+    expect(patBody.items.map((p: { patientId: string }) => p.patientId)).toEqual([
+      "patient-2",
+      "patient-1",
+    ]);
+
+    const filteredRes = await router(
+      makeReq("GET", "/doctor/patients", "d1-tok", undefined, { q: "Asha" })
+    );
+    expect(JSON.parse(filteredRes.body).items).toHaveLength(1);
+    expect(JSON.parse(filteredRes.body).items[0].patientId).toBe("patient-1");
+
+    // Enforces configured maxSlotDurationMinutes from SystemConfig
+    await users.upsertSystemConfig({
+      clinicName: "CarePortal Clinic",
+      patientSelfRegistrationEnabled: true,
+      doctorSelfRegistrationEnabled: true,
+      defaultConsultationFeeInr: 500,
+      maxSlotDurationMinutes: 30,
+      maintenanceBanner: "",
+      updatedByUserId: "admin-1",
+      nowIso: "2026-12-10T03:30:00Z",
+    });
+    const overLimitSlot = await router(
+      makeReq("POST", "/doctor/slots", "d1-tok", {
+        date: "2026-12-12",
+        startTime: "14:00",
+        endTime: "15:00",
+      })
+    );
+    expect(overLimitSlot.statusCode).toBe(400);
   });
 });

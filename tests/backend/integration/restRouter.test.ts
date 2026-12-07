@@ -257,6 +257,16 @@ describe("Unified REST Router Entrypoint Integration", () => {
       approvalStatus: "APPROVED",
       now: nowDate,
     });
+    await users.createUserProfile({
+      userId: adminCaller.userId,
+      name: "Admin One",
+      email: adminCaller.email,
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+      now: nowDate,
+    });
 
     await doctors.onboardDoctorTransaction({
       doctorId: "doc_1",
@@ -287,6 +297,7 @@ describe("Unified REST Router Entrypoint Integration", () => {
       notificationService,
       adminService,
       jwtVerifier: testJwtVerifier,
+      users,
       corsOrigin: "http://localhost:3000",
     });
 

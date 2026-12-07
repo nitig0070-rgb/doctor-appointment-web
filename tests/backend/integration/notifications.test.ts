@@ -233,6 +233,7 @@ describe("Increment 9A Notifications Outbox, WebSocket Delivery, RBAC & Recovery
       paymentService,
       notificationService,
       jwtVerifier,
+      users,
       corsOrigin: "http://localhost:3000",
     });
     const wsHandler = createWebSocketHandler(notificationService);

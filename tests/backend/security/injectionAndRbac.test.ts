@@ -3,8 +3,11 @@ import {
   authenticateRequest,
   requireRole,
   resolveRoleFromGroups,
+  verifyAuthoritativeUserRecord,
   type JwtVerifier,
 } from "../../../backend/src/middleware/auth.js";
+import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
+import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
 import {
   buildSafeUpdateExpression,
   decodeCursor,
@@ -145,5 +148,168 @@ describe("Security: JWT authentication & RBAC isolation", () => {
     expect(() => requireRole(doctor, ["ADMIN"])).toThrow(AppError);
     expect(() => requireRole(admin, ["ADMIN"])).not.toThrow();
     expect(doctor.doctorId).toBe("doc-2");
+  });
+
+  it("enforces authoritative DynamoDB user record validation on stale JWTs, suspended/rejected users, and doctorId overrides", async () => {
+    const db = new InMemoryDynamoDbAdapter();
+    const users = new UserRepository(db);
+
+    const jwtAdminClaim = {
+      userId: "u-sec-1",
+      email: "sec1@example.com",
+      role: "ADMIN" as const,
+      groups: ["ADMIN" as const],
+    };
+
+    // Missing USER# record rejected 403
+    await expect(
+      verifyAuthoritativeUserRecord(jwtAdminClaim, users)
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    // Unconfirmed / unverified user rejected 403
+    await users.createUserProfile({
+      userId: "u-sec-unconf",
+      name: "Unconfirmed User",
+      email: "unconf@example.com",
+      role: "PATIENT",
+      status: "UNCONFIRMED",
+      emailVerified: false,
+      approvalStatus: "ACTIVE",
+    });
+    await expect(
+      verifyAuthoritativeUserRecord(
+        {
+          userId: "u-sec-unconf",
+          email: "unconf@example.com",
+          role: "PATIENT",
+          groups: ["PATIENT"],
+        },
+        users
+      )
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    // Demoted user (JWT still says ADMIN, DB says PATIENT) immediately rejected 403 ROLE_CHANGED
+    await users.createUserProfile({
+      userId: "u-sec-1",
+      name: "Demoted User",
+      email: "sec1@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    await expect(
+      verifyAuthoritativeUserRecord(jwtAdminClaim, users)
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      details: { reason: "ROLE_CHANGED" },
+    });
+
+    // Suspended user immediately rejected 403 ACCOUNT_SUSPENDED
+    await users.createUserProfile({
+      userId: "u-sec-susp",
+      name: "Suspended Patient",
+      email: "susp@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "SUSPENDED",
+    });
+    await expect(
+      verifyAuthoritativeUserRecord(
+        {
+          userId: "u-sec-susp",
+          email: "susp@example.com",
+          role: "PATIENT",
+          groups: ["PATIENT"],
+        },
+        users
+      )
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      details: { reason: "ACCOUNT_SUSPENDED" },
+    });
+
+    // Pending and rejected doctors rejected 403
+    await users.createUserProfile({
+      userId: "u-doc-pend",
+      name: "Pending Doctor",
+      email: "docp@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "PENDING_APPROVAL",
+      doctorId: "doc-p",
+    });
+    await expect(
+      verifyAuthoritativeUserRecord(
+        {
+          userId: "u-doc-pend",
+          email: "docp@example.com",
+          role: "DOCTOR",
+          groups: ["DOCTOR"],
+          doctorId: "doc-p",
+        },
+        users
+      )
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      details: { reason: "DOCTOR_PENDING_APPROVAL" },
+    });
+
+    await users.createUserProfile({
+      userId: "u-doc-rej",
+      name: "Rejected Doctor",
+      email: "docr@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "REJECTED",
+      doctorId: "doc-r",
+    });
+    await expect(
+      verifyAuthoritativeUserRecord(
+        {
+          userId: "u-doc-rej",
+          email: "docr@example.com",
+          role: "DOCTOR",
+          groups: ["DOCTOR"],
+          doctorId: "doc-r",
+        },
+        users
+      )
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      details: { reason: "DOCTOR_REJECTED" },
+    });
+
+    // Authoritative profile overrides stale custom:doctorId claim when DB doctorId differs
+    await users.createUserProfile({
+      userId: "u-doc-ok",
+      name: "Approved Doctor",
+      email: "docok@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "APPROVED",
+      doctorId: "doc-real",
+    });
+    const verified = await verifyAuthoritativeUserRecord(
+      {
+        userId: "u-doc-ok",
+        email: "old-claim@example.com",
+        role: "DOCTOR",
+        groups: ["DOCTOR"],
+        doctorId: "doc-tampered",
+      },
+      users
+    );
+    expect(verified).toEqual({
+      userId: "u-doc-ok",
+      email: "docok@example.com",
+      role: "DOCTOR",
+      groups: ["DOCTOR"],
+      doctorId: "doc-real",
+    });
   });
 });

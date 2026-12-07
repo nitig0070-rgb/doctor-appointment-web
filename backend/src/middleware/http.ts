@@ -1,7 +1,12 @@
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from "aws-lambda";
 import { ZodError, type ZodType } from "zod";
+import type { UserRepository } from "../repositories/userRepository.js";
 import { AppError, type ApiErrorEnvelope, type AuthenticatedUser } from "../types/common.js";
-import { authenticateRequest, type JwtVerifier } from "./auth.js";
+import {
+  authenticateRequest,
+  verifyAuthoritativeUserRecord,
+  type JwtVerifier,
+} from "./auth.js";
 
 const MAX_JSON_BODY_BYTES = 128 * 1024; // 128 KB for JSON APIs (files go direct to S3)
 
@@ -179,6 +184,7 @@ export function createApiRouter(options: {
   routes: RouteDefinition[];
   jwtVerifier: JwtVerifier;
   corsOrigin: string;
+  users?: UserRepository;
 }) {
   return async function handleApiEvent(
     event: APIGatewayProxyEvent
@@ -204,7 +210,10 @@ export function createApiRouter(options: {
 
         let user: AuthenticatedUser | undefined;
         if (route.authRequired) {
-          user = await authenticateRequest(event.headers, options.jwtVerifier);
+          const jwtUser = await authenticateRequest(event.headers, options.jwtVerifier);
+          user = options.users
+            ? await verifyAuthoritativeUserRecord(jwtUser, options.users)
+            : jwtUser;
         }
 
         const query: Record<string, string> = {};

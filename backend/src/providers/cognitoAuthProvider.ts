@@ -4,6 +4,7 @@ import {
   AdminGetUserCommand,
   AdminRemoveUserFromGroupCommand,
   AdminSetUserPasswordCommand,
+  AdminUserGlobalSignOutCommand,
   CognitoIdentityProviderClient,
   ConfirmSignUpCommand,
   InitiateAuthCommand,
@@ -31,6 +32,7 @@ export interface CognitoAuthProvider {
   resendConfirmationCode(params: { email: string }): Promise<void>;
   addUserToGroup(params: { username: string; group: UserRole }): Promise<void>;
   removeUserFromGroup(params: { username: string; group: UserRole }): Promise<void>;
+  globalSignOut?(params: { username: string }): Promise<void>;
   adminCreateUser(params: {
     email: string;
     name: string;
@@ -125,6 +127,15 @@ export class AwsCognitoAuthProvider implements CognitoAuthProvider {
         UserPoolId: this.userPoolId,
         Username: params.username,
         GroupName: params.group,
+      })
+    );
+  }
+
+  async globalSignOut(params: { username: string }): Promise<void> {
+    await this.client.send(
+      new AdminUserGlobalSignOutCommand({
+        UserPoolId: this.userPoolId,
+        Username: params.username,
       })
     );
   }

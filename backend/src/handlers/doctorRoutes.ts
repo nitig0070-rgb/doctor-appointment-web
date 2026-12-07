@@ -99,6 +99,37 @@ export function createDoctorRoutes(doctorService: DoctorService): RouteDefinitio
       },
     },
     {
+      method: "GET",
+      path: "/doctor/profile",
+      authRequired: true,
+      handler: async (ctx) => {
+        const result = await doctorService.getDoctorProfile(ctx.user!);
+        return { statusCode: 200, body: { doctor: result } };
+      },
+    },
+    {
+      method: "PATCH",
+      path: "/doctor/profile",
+      authRequired: true,
+      handler: async (ctx) => {
+        const body = parseJsonBody(ctx.event, anyObjectSchema);
+        const result = await doctorService.updateDoctorProfile(ctx.user!, body, {
+          ipAddress: extractClientIp(ctx.event),
+          requestId: ctx.requestId,
+        });
+        return { statusCode: 200, body: { doctor: result } };
+      },
+    },
+    {
+      method: "GET",
+      path: "/doctor/patients",
+      authRequired: true,
+      handler: async (ctx) => {
+        const result = await doctorService.listAuthorizedPatients(ctx.user!, ctx.query);
+        return { statusCode: 200, body: result };
+      },
+    },
+    {
       method: "DELETE",
       path: "/doctor/slots/:date/:startTime",
       authRequired: true,

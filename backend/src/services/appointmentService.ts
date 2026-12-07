@@ -124,8 +124,20 @@ export class AppointmentService {
           this.deps.doctors.getScheduleLock(input.doctorId, input.date),
         ]);
 
-        if (!patient || patient.status !== "CONFIRMED") {
-          throw new AppError(403, "FORBIDDEN", "Patient account is not confirmed");
+        if (
+          !patient ||
+          patient.status !== "CONFIRMED" ||
+          !patient.emailVerified ||
+          patient.role !== "PATIENT" ||
+          patient.approvalStatus === "SUSPENDED" ||
+          patient.approvalStatus === "REJECTED" ||
+          patient.approvalStatus === "PENDING_APPROVAL"
+        ) {
+          throw new AppError(
+            403,
+            "FORBIDDEN",
+            "Patient account is not active or authorized for booking"
+          );
         }
         if (!doctor || doctor.approvalStatus !== "APPROVED") {
           throw new AppError(404, "NOT_FOUND", "Approved doctor not found");

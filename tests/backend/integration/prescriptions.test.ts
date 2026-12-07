@@ -198,6 +198,26 @@ describe("Prescriptions Lifecycle, Immutability, Concurrency, Cancellation & RBA
       approvalStatus: "APPROVED",
       now: nowDate,
     });
+    await usersRepo.createUserProfile({
+      userId: otherPatientCaller.userId,
+      name: "Patient Two",
+      email: otherPatientCaller.email,
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "APPROVED",
+      now: nowDate,
+    });
+    await usersRepo.createUserProfile({
+      userId: adminCaller.userId,
+      name: "Admin One",
+      email: adminCaller.email,
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+      now: nowDate,
+    });
 
     await doctorsRepo.onboardDoctorTransaction({
       doctorId: "doc_1",
@@ -282,6 +302,7 @@ describe("Prescriptions Lifecycle, Immutability, Concurrency, Cancellation & RBA
     router = createApiRouter({
       routes: createPrescriptionRoutes(rxService),
       jwtVerifier,
+      users: usersRepo,
       corsOrigin: "http://localhost:3000",
     });
   });
@@ -990,6 +1011,7 @@ describe("Prescriptions Lifecycle, Immutability, Concurrency, Cancellation & RBA
     const hookedRouter = createApiRouter({
       routes: createPrescriptionRoutes(hookedRxService),
       jwtVerifier,
+      users: usersRepo,
       corsOrigin: "http://localhost:3000",
     });
 

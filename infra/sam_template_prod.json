@@ -664,7 +664,8 @@
                   "cognito-idp:AdminSetUserPassword",
                   "cognito-idp:AdminAddUserToGroup",
                   "cognito-idp:AdminRemoveUserFromGroup",
-                  "cognito-idp:AdminGetUser"
+                  "cognito-idp:AdminGetUser",
+                  "cognito-idp:AdminUserGlobalSignOut"
                 ],
                 "Resource": { "Fn::GetAtt": ["DoctorAppointmentUserPool", "Arn"] }
               }

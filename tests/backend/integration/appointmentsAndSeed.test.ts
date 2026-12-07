@@ -112,6 +112,7 @@ describe("Appointments CRUD, Concurrency, RBAC & 1,050-Record Seed Integration",
         ...createAppointmentRoutes(appointmentService),
       ],
       jwtVerifier: cognito,
+      users,
       corsOrigin: "http://localhost:3000",
     });
 
@@ -119,6 +120,15 @@ describe("Appointments CRUD, Concurrency, RBAC & 1,050-Record Seed Integration",
       sub: "admin-1",
       email: "admin@example.com",
       groups: ["ADMIN"],
+    });
+    await users.createUserProfile({
+      userId: "admin-1",
+      name: "Platform Admin",
+      email: "admin@example.com",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
     });
 
     for (const [sub, name, email, tok] of [

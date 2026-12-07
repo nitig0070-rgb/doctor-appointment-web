@@ -1,7 +1,16 @@
 export type UserRole = "PATIENT" | "DOCTOR" | "ADMIN";
 
-export type ApprovalStatus = "PENDING_APPROVAL" | "APPROVED" | "SUSPENDED" | "ACTIVE";
-export type DoctorApprovalStatus = "PENDING_APPROVAL" | "APPROVED" | "SUSPENDED";
+export type ApprovalStatus =
+  | "PENDING_APPROVAL"
+  | "APPROVED"
+  | "SUSPENDED"
+  | "REJECTED"
+  | "ACTIVE";
+export type DoctorApprovalStatus =
+  | "PENDING_APPROVAL"
+  | "APPROVED"
+  | "SUSPENDED"
+  | "REJECTED";
 
 export type AppointmentStatus =
   | "PENDING"
@@ -54,8 +63,8 @@ export interface ApiErrorEnvelope {
 }
 
 export interface AccountRestrictionInfo {
-  reason: "ACCOUNT_SUSPENDED" | "DOCTOR_PENDING_APPROVAL";
-  approvalStatus: "SUSPENDED" | "PENDING_APPROVAL";
+  reason: "ACCOUNT_SUSPENDED" | "DOCTOR_PENDING_APPROVAL" | "DOCTOR_REJECTED";
+  approvalStatus: "SUSPENDED" | "PENDING_APPROVAL" | "REJECTED";
   message: string;
 }
 
@@ -210,6 +219,83 @@ export interface CreateDoctorByAdminInput {
   qualifications: string;
   experienceYears: number;
   consultationFeeInr: number;
+}
+
+export interface UpdateDoctorProfileInput {
+  name: string;
+  specialty: string;
+  qualifications: string;
+  experienceYears: number;
+  consultationFeeInr: number;
+}
+
+export interface DoctorAuthorizedPatientView {
+  patientId: string;
+  patientName: string;
+  appointmentCount: number;
+  latestAppointmentId: string;
+  latestAppointmentDate: string;
+  latestStartTime: string;
+  latestStatus: AppointmentStatus;
+}
+
+export interface DoctorAuthorizedPatientsResponse {
+  items: DoctorAuthorizedPatientView[];
+  nextCursor?: string;
+  hasMore: boolean;
+}
+
+export interface AdminUserSummaryView {
+  userId: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  status: "UNCONFIRMED" | "CONFIRMED";
+  emailVerified: boolean;
+  approvalStatus: ApprovalStatus;
+  doctorId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminUsersListResponse {
+  items: AdminUserSummaryView[];
+  nextCursor?: string;
+  hasMore: boolean;
+}
+
+export interface UpdateUserRoleInput {
+  role: UserRole;
+  reason?: string;
+  doctorProfile?: {
+    specialty: string;
+    qualifications: string;
+    experienceYears: number;
+    consultationFeeInr: number;
+  };
+}
+
+export interface SystemConfigView {
+  configId: "SYSTEM";
+  clinicName: string;
+  patientSelfRegistrationEnabled: boolean;
+  doctorSelfRegistrationEnabled: boolean;
+  defaultConsultationFeeInr: number;
+  maxSlotDurationMinutes: number;
+  maintenanceBanner: string;
+  version: number;
+  updatedAt: string;
+  updatedByUserId?: string;
+}
+
+export interface UpdateSystemConfigInput {
+  clinicName: string;
+  patientSelfRegistrationEnabled: boolean;
+  doctorSelfRegistrationEnabled: boolean;
+  defaultConsultationFeeInr: number;
+  maxSlotDurationMinutes: number;
+  maintenanceBanner: string;
+  expectedVersion?: number;
 }
 
 export interface AppointmentView {

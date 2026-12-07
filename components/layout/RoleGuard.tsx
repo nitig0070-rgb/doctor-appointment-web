@@ -51,17 +51,26 @@ export function RoleGuard({
     const isSuspended =
       accountRestriction?.reason === "ACCOUNT_SUSPENDED" ||
       profile?.approvalStatus === "SUSPENDED";
+    const isRejected =
+      accountRestriction?.reason === "DOCTOR_REJECTED" ||
+      profile?.approvalStatus === "REJECTED";
     return (
       <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
         <section className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
           <h1 className="text-lg font-bold text-slate-900">
-            {isSuspended ? "Account Suspended" : "Account Pending Admin Approval"}
+            {isSuspended
+              ? "Account Suspended"
+              : isRejected
+                ? "Doctor Application Rejected"
+                : "Account Pending Admin Approval"}
           </h1>
           <p className="mt-2 text-sm text-slate-600">
             {accountRestriction?.message ??
               (isSuspended
                 ? "Your account has been suspended by an administrator."
-                : "Your doctor profile requires administrator approval before portal access.")}
+                : isRejected
+                  ? "Your doctor registration was rejected by an administrator."
+                  : "Your doctor profile requires administrator approval before portal access.")}
           </p>
           <p className="mt-2 text-xs text-slate-500">
             Status:{" "}

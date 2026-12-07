@@ -131,7 +131,7 @@ function AdminDoctorsContent() {
 
   async function handleApprovalChange(
     doctorId: string,
-    approvalStatus: "APPROVED" | "SUSPENDED"
+    approvalStatus: "APPROVED" | "SUSPENDED" | "REJECTED"
   ) {
     const trimmedReason = governanceReason.trim();
     if (trimmedReason && (trimmedReason.length < 2 || trimmedReason.length > 200)) {
@@ -368,6 +368,7 @@ function AdminDoctorsContent() {
             <option value="">All Statuses</option>
             <option value="PENDING_APPROVAL">PENDING_APPROVAL</option>
             <option value="APPROVED">APPROVED</option>
+            <option value="REJECTED">REJECTED</option>
             <option value="SUSPENDED">SUSPENDED</option>
           </select>
         </div>
@@ -478,6 +479,19 @@ function AdminDoctorsContent() {
                     className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                   >
                     Approve
+                  </button>
+                ) : null}
+
+                {doc.approvalStatus === "PENDING_APPROVAL" ? (
+                  <button
+                    type="button"
+                    disabled={busyDoctorId === doc.doctorId}
+                    onClick={() =>
+                      void handleApprovalChange(doc.doctorId, "REJECTED")
+                    }
+                    className="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50"
+                  >
+                    Reject
                   </button>
                 ) : null}
 

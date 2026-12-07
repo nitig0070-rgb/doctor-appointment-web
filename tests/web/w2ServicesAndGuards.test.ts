@@ -115,6 +115,21 @@ describe("Stage W2 — RBAC Guards, Domain Validators & Role Service Contracts",
       message: "Account suspended by admin",
     });
 
+    const rejectedErr = new ApiClientError({
+      status: 403,
+      code: "FORBIDDEN",
+      message: "Doctor application was rejected by Admin",
+      details: {
+        reason: "DOCTOR_REJECTED",
+        approvalStatus: "REJECTED",
+      },
+    });
+    assert.deepEqual(parseAccountRestriction(rejectedErr), {
+      reason: "DOCTOR_REJECTED",
+      approvalStatus: "REJECTED",
+      message: "Doctor application was rejected by Admin",
+    });
+
     assert.equal(
       evaluateRouteAccess({
         status: "unauthenticated",
@@ -457,9 +472,11 @@ describe("Stage W2 — RBAC Guards, Domain Validators & Role Service Contracts",
       path.join(effectiveRoot, "features/admin/components/AdminCharts.tsx"),
       path.join(effectiveRoot, "app/admin/dashboard/page.tsx"),
       path.join(effectiveRoot, "app/admin/doctors/page.tsx"),
+      path.join(effectiveRoot, "app/admin/users/page.tsx"),
       path.join(effectiveRoot, "app/admin/appointments/page.tsx"),
       path.join(effectiveRoot, "app/admin/payments/page.tsx"),
       path.join(effectiveRoot, "app/admin/audit-logs/page.tsx"),
+      path.join(effectiveRoot, "app/admin/settings/page.tsx"),
     ];
 
     for (const filePath of adminPaths) {
@@ -785,7 +802,18 @@ describe("Stage W2 — RBAC Guards, Domain Validators & Role Service Contracts",
     });
     await doctorsApi.getDoctorSlotsForDate("doc-1", "2026-12-10");
     await doctorsApi.deleteDoctorSlot("2026-12-10", "10:00");
+    await doctorsApi.getDoctorProfile();
+    await doctorsApi.updateDoctorProfile({
+      name: "Dr. Nair",
+      specialty: "Cardiology",
+      qualifications: "MBBS, DM",
+      experienceYears: 11,
+      consultationFeeInr: 850,
+    });
+    await doctorsApi.listAuthorizedPatients({ q: "Asha" });
     assert.ok(calls.some((c) => c.method === "POST" && c.url.endsWith("/doctor/slots")));
+    assert.ok(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/doctor/profile")));
+    assert.ok(calls.some((c) => c.method === "GET" && c.url.includes("/doctor/patients")));
     assert.ok(
       calls.some((c) => c.method === "DELETE" && c.url.endsWith("/doctor/slots/2026-12-10/10%3A00"))
     );
@@ -808,6 +836,23 @@ describe("Stage W2 — RBAC Guards, Domain Validators & Role Service Contracts",
       approvalStatus: "SUSPENDED",
       reason: "Verification expired",
     });
+    await adminApi.updateDoctorApproval("doc-2", {
+      approvalStatus: "REJECTED",
+      reason: "Invalid credentials",
+    });
+    await adminApi.listUsers({ role: "PATIENT", q: "Asha" });
+    await adminApi.updateUserStatus("u-pat-1", { approvalStatus: "SUSPENDED" });
+    await adminApi.updateUserRole("u-pat-1", { role: "ADMIN" });
+    await adminApi.getSystemConfig();
+    await adminApi.updateSystemConfig({
+      clinicName: "CarePortal Central",
+      patientSelfRegistrationEnabled: true,
+      doctorSelfRegistrationEnabled: true,
+      defaultConsultationFeeInr: 600,
+      maxSlotDurationMinutes: 60,
+      maintenanceBanner: "",
+      expectedVersion: 1,
+    });
     await adminApi.reconcileDoctorSync();
     await adminApi.listAdminPayments({ kind: "REFUND", status: "PENDING" });
     await adminApi.reconcileRefund("appt-1", "ref-1");
@@ -816,6 +861,14 @@ describe("Stage W2 — RBAC Guards, Domain Validators & Role Service Contracts",
         (c) =>
           c.method === "PATCH" && c.url.endsWith("/admin/doctors/doc-1/approval")
       )
+    );
+    assert.ok(
+      calls.some(
+        (c) => c.method === "PATCH" && c.url.endsWith("/admin/users/u-pat-1/role")
+      )
+    );
+    assert.ok(
+      calls.some((c) => c.method === "PATCH" && c.url.endsWith("/admin/config"))
     );
     assert.ok(
       calls.some(

@@ -123,10 +123,22 @@ function DoctorDashboardContent() {
           All Assigned Appointments
         </Link>
         <Link
+          href="/doctor/patients"
+          className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+        >
+          Authorized Patients
+        </Link>
+        <Link
           href="/doctor/prescriptions"
           className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
         >
           Issued Prescriptions
+        </Link>
+        <Link
+          href="/doctor/profile"
+          className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+        >
+          Manage Doctor Profile
         </Link>
       </div>
 

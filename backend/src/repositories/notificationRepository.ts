@@ -26,7 +26,8 @@ export type NotificationOutboxEventType =
   | "PAYMENT_REFUND_COMPLETED"
   | "PAYMENT_REFUND_FAILED"
   | "DOCTOR_APPROVED"
-  | "DOCTOR_SUSPENDED";
+  | "DOCTOR_SUSPENDED"
+  | "DOCTOR_REJECTED";
 
 export type NotificationCategory =
   | "APPOINTMENT"

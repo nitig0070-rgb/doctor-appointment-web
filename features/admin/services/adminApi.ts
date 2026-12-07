@@ -2,6 +2,9 @@ import { getDefaultApiClient, type WebApiClient } from "../../../lib/api/client"
 import type {
   AdminDashboardChartsResponse,
   AdminPaymentsListResponse,
+  AdminUsersListResponse,
+  AdminUserSummaryView,
+  ApprovalStatus,
   AuditLogsListResponse,
   CreateDoctorByAdminInput,
   DoctorApprovalStatus,
@@ -10,6 +13,10 @@ import type {
   PaymentOrderView,
   PaymentStatus,
   RefundView,
+  SystemConfigView,
+  UpdateSystemConfigInput,
+  UpdateUserRoleInput,
+  UserRole,
 } from "../../../lib/types/api";
 import { generateIdempotencyKey } from "../../../lib/validation/clinic";
 
@@ -73,7 +80,7 @@ export function createAdminApi(apiClient?: WebApiClient) {
 
     async updateDoctorApproval(
       doctorId: string,
-      input: { approvalStatus: "APPROVED" | "SUSPENDED"; reason?: string }
+      input: { approvalStatus: "APPROVED" | "SUSPENDED" | "REJECTED"; reason?: string }
     ): Promise<DoctorProfileView> {
       return api.patch<DoctorProfileView>(
         `/admin/doctors/${encodeURIComponent(doctorId)}/approval`,
@@ -156,6 +163,78 @@ export function createAdminApi(apiClient?: WebApiClient) {
         `/appointments/${encodeURIComponent(appointmentId)}/payments/refund/${encodeURIComponent(refundId)}/reconcile`,
         {}
       );
+    },
+
+    async listUsers(params?: {
+      role?: UserRole | "";
+      approvalStatus?: ApprovalStatus | "";
+      q?: string;
+      limit?: number;
+      cursor?: string;
+    }): Promise<AdminUsersListResponse> {
+      return api.get<AdminUsersListResponse>("/admin/users", {
+        role: params?.role || undefined,
+        approvalStatus: params?.approvalStatus || undefined,
+        q: params?.q?.trim() || undefined,
+        limit: params?.limit ?? 20,
+        cursor: params?.cursor,
+      });
+    },
+
+    async updateUserStatus(
+      userId: string,
+      input: { approvalStatus: "ACTIVE" | "SUSPENDED"; reason?: string }
+    ): Promise<AdminUserSummaryView> {
+      return api.patch<AdminUserSummaryView>(
+        `/admin/users/${encodeURIComponent(userId)}/status`,
+        {
+          approvalStatus: input.approvalStatus,
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+        }
+      );
+    },
+
+    async updateUserRole(
+      userId: string,
+      input: UpdateUserRoleInput
+    ): Promise<AdminUserSummaryView> {
+      return api.patch<AdminUserSummaryView>(
+        `/admin/users/${encodeURIComponent(userId)}/role`,
+        {
+          role: input.role,
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+          ...(input.doctorProfile
+            ? {
+                doctorProfile: {
+                  specialty: input.doctorProfile.specialty.trim(),
+                  qualifications: input.doctorProfile.qualifications.trim(),
+                  experienceYears: Number(input.doctorProfile.experienceYears),
+                  consultationFeeInr: Number(input.doctorProfile.consultationFeeInr),
+                },
+              }
+            : {}),
+        }
+      );
+    },
+
+    async getSystemConfig(): Promise<SystemConfigView> {
+      return api.get<SystemConfigView>("/admin/config");
+    },
+
+    async updateSystemConfig(
+      input: UpdateSystemConfigInput
+    ): Promise<SystemConfigView> {
+      return api.patch<SystemConfigView>("/admin/config", {
+        clinicName: input.clinicName.trim(),
+        patientSelfRegistrationEnabled: Boolean(input.patientSelfRegistrationEnabled),
+        doctorSelfRegistrationEnabled: Boolean(input.doctorSelfRegistrationEnabled),
+        defaultConsultationFeeInr: Number(input.defaultConsultationFeeInr),
+        maxSlotDurationMinutes: Number(input.maxSlotDurationMinutes),
+        maintenanceBanner: input.maintenanceBanner.trim(),
+        ...(input.expectedVersion !== undefined
+          ? { expectedVersion: input.expectedVersion }
+          : {}),
+      });
     },
   };
 }

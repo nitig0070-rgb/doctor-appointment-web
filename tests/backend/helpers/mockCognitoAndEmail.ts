@@ -171,6 +171,15 @@ export class LocalCognitoTestHarness implements CognitoAuthProvider, JwtVerifier
     user.groups = user.groups.filter((g) => g !== params.group);
   }
 
+  async globalSignOut(params: { username: string }): Promise<void> {
+    const emailLower = params.username.trim().toLowerCase();
+    for (const [refreshToken, storedEmail] of this.refreshStore.entries()) {
+      if (storedEmail === emailLower) {
+        this.refreshStore.delete(refreshToken);
+      }
+    }
+  }
+
   async adminCreateUser(params: {
     email: string;
     name: string;

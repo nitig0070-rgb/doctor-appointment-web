@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { resolveRoleFromGroups, type JwtVerifier } from "../middleware/auth.js";
 import type { RateLimiter } from "../middleware/rateLimit.js";
 import type { CognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
 import type { AuditRepository } from "../repositories/auditRepository.js";
@@ -89,6 +90,7 @@ export class AuthService {
       audit: AuditRepository;
       rateLimiter: RateLimiter;
       sessionEncryptionKey: string;
+      jwtVerifier?: JwtVerifier;
       nowSeconds?: () => number;
       minAuthResponseMs?: number;
     }
@@ -161,6 +163,15 @@ export class AuthService {
     message: string;
   }> {
     const input = registerSchema.parse(rawBody);
+    const sysConfig = await this.deps.users.getSystemConfig();
+    if (!sysConfig.patientSelfRegistrationEnabled) {
+      throw new AppError(
+        403,
+        "FORBIDDEN",
+        "Patient self-registration is currently disabled by administrator configuration.",
+        { reason: "REGISTRATION_DISABLED" }
+      );
+    }
     const nowEpoch = this.nowEpoch();
     const emailHash = hashEmailIdentifier(input.email);
 
@@ -222,6 +233,15 @@ export class AuthService {
     }
 
     const input = doctorRegisterSchema.parse(rawBody);
+    const sysConfig = await this.deps.users.getSystemConfig();
+    if (!sysConfig.doctorSelfRegistrationEnabled) {
+      throw new AppError(
+        403,
+        "FORBIDDEN",
+        "Doctor self-registration is currently disabled by administrator configuration.",
+        { reason: "REGISTRATION_DISABLED" }
+      );
+    }
     const nowEpoch = this.nowEpoch();
     const nowIso = new Date(nowEpoch * 1000).toISOString();
     const emailHash = hashEmailIdentifier(input.email);
@@ -431,7 +451,8 @@ export class AuthService {
         profile.status === "CONFIRMED" &&
         profile.emailVerified &&
         (profile.role !== "DOCTOR" || profile.approvalStatus === "APPROVED") &&
-        profile.approvalStatus !== "SUSPENDED";
+        profile.approvalStatus !== "SUSPENDED" &&
+        profile.approvalStatus !== "REJECTED";
 
       if (eligible) {
         const { session } = await this.deps.cognito.initiateCustomAuth({
@@ -577,6 +598,12 @@ export class AuthService {
         approvalStatus: "SUSPENDED",
       });
     }
+    if (profile.role === "DOCTOR" && profile.approvalStatus === "REJECTED") {
+      throw new AppError(403, "FORBIDDEN", "Doctor application was rejected by Admin", {
+        reason: "DOCTOR_REJECTED",
+        approvalStatus: "REJECTED",
+      });
+    }
     if (profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
       throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval", {
         reason: "DOCTOR_PENDING_APPROVAL",
@@ -608,6 +635,45 @@ export class AuthService {
     };
   }
 
+  private async extractRefreshedIdentity(accessToken: string): Promise<{
+    sub?: string;
+    tokenRole?: AuthenticatedUser["role"];
+  } | null> {
+    if (this.deps.jwtVerifier) {
+      let claims;
+      try {
+        claims = await this.deps.jwtVerifier.verify(accessToken);
+      } catch {
+        throw new AppError(401, "UNAUTHORIZED", "Invalid refreshed token");
+      }
+      let tokenRole: AuthenticatedUser["role"] | undefined;
+      if (claims["cognito:groups"]?.length) {
+        tokenRole = resolveRoleFromGroups(claims["cognito:groups"]).role;
+      }
+      return { sub: claims.sub, tokenRole };
+    }
+
+    const parts = accessToken.split(".");
+    if (parts.length !== 3) {
+      return null;
+    }
+    try {
+      const payload = JSON.parse(
+        Buffer.from(parts[1]!, "base64url").toString("utf8")
+      ) as Record<string, unknown>;
+      const sub = typeof payload.sub === "string" ? payload.sub : undefined;
+      const rawGroups = Array.isArray(payload["cognito:groups"])
+        ? payload["cognito:groups"].filter((g): g is string => typeof g === "string")
+        : [];
+      const tokenRole = rawGroups.length
+        ? resolveRoleFromGroups(rawGroups).role
+        : undefined;
+      return { sub, tokenRole };
+    } catch {
+      return null;
+    }
+  }
+
   async refreshSession(
     rawBody: unknown,
     meta: { ipAddress: string }
@@ -619,14 +685,60 @@ export class AuthService {
       nowSeconds: this.nowEpoch(),
     });
 
+    let refreshed: { accessToken: string; idToken: string; expiresIn: number };
     try {
-      return await this.deps.cognito.refreshTokens({
+      refreshed = await this.deps.cognito.refreshTokens({
         refreshToken: input.refreshToken,
       });
     } catch (err) {
       if (err instanceof AppError) throw err;
       throw new AppError(401, "UNAUTHORIZED", "Invalid or expired refresh token");
     }
+
+    const identity = await this.extractRefreshedIdentity(refreshed.accessToken);
+    if (identity?.sub) {
+      const profile = await this.deps.users.getByUserId(identity.sub);
+      if (!profile || profile.status !== "CONFIRMED" || !profile.emailVerified) {
+        throw new AppError(403, "FORBIDDEN", "Account is inactive or unconfirmed");
+      }
+      if (profile.approvalStatus === "SUSPENDED") {
+        await this.deps.cognito.globalSignOut?.({ username: profile.email }).catch(() => undefined);
+        throw new AppError(403, "FORBIDDEN", "Account is suspended", {
+          reason: "ACCOUNT_SUSPENDED",
+          approvalStatus: "SUSPENDED",
+        });
+      }
+      if (profile.role === "DOCTOR" && profile.approvalStatus === "REJECTED") {
+        await this.deps.cognito.globalSignOut?.({ username: profile.email }).catch(() => undefined);
+        throw new AppError(403, "FORBIDDEN", "Doctor application was rejected by Admin", {
+          reason: "DOCTOR_REJECTED",
+          approvalStatus: "REJECTED",
+        });
+      }
+      if (profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
+        throw new AppError(403, "FORBIDDEN", "Doctor account requires Admin approval", {
+          reason: "DOCTOR_PENDING_APPROVAL",
+          approvalStatus: "PENDING_APPROVAL",
+        });
+      }
+      if (
+        profile.role !== "DOCTOR" &&
+        profile.approvalStatus !== "ACTIVE" &&
+        profile.approvalStatus !== "APPROVED"
+      ) {
+        throw new AppError(403, "FORBIDDEN", "Account access is restricted");
+      }
+      if (identity.tokenRole && identity.tokenRole !== profile.role) {
+        throw new AppError(
+          403,
+          "FORBIDDEN",
+          "Session role changed; please sign in again",
+          { reason: "ROLE_CHANGED", currentRole: profile.role }
+        );
+      }
+    }
+
+    return refreshed;
   }
 
   async getMe(user: AuthenticatedUser): Promise<{
@@ -649,6 +761,12 @@ export class AuthService {
       throw new AppError(403, "FORBIDDEN", "Account is suspended", {
         reason: "ACCOUNT_SUSPENDED",
         approvalStatus: "SUSPENDED",
+      });
+    }
+    if (user.role === "DOCTOR" && profile.approvalStatus === "REJECTED") {
+      throw new AppError(403, "FORBIDDEN", "Doctor application was rejected by Admin", {
+        reason: "DOCTOR_REJECTED",
+        approvalStatus: "REJECTED",
       });
     }
     if (user.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {

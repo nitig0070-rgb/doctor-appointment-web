@@ -299,6 +299,14 @@ function buildCopyForRecipient(
         entityType: "DOCTOR",
         entityId: outbox.doctorId ?? "doctor",
       };
+    case "DOCTOR_REJECTED":
+      return {
+        category: "SYSTEM",
+        title: "Doctor Application Rejected",
+        message: "Your doctor registration was rejected by an administrator.",
+        entityType: "DOCTOR",
+        entityId: outbox.doctorId ?? "doctor",
+      };
   }
 }
 
@@ -392,7 +400,8 @@ export class NotificationService {
         break;
       }
       case "DOCTOR_APPROVED":
-      case "DOCTOR_SUSPENDED": {
+      case "DOCTOR_SUSPENDED":
+      case "DOCTOR_REJECTED": {
         if (outbox.doctorUserId) {
           addRecipient(outbox.doctorUserId, "DOCTOR");
         } else if (outbox.doctorId) {
@@ -483,7 +492,10 @@ export class NotificationService {
 
     let staleConnectionsRemoved = 0;
     try {
-      if (leased.eventType === "DOCTOR_SUSPENDED" && leased.doctorUserId) {
+      if (
+        (leased.eventType === "DOCTOR_SUSPENDED" || leased.eventType === "DOCTOR_REJECTED") &&
+        leased.doctorUserId
+      ) {
         await this.revokeUserConnections(leased.doctorUserId);
       }
 

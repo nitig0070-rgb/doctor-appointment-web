@@ -25,7 +25,7 @@ export interface DoctorProfileRecord extends DynamoItem {
   qualifications: string;
   experienceYears: number;
   consultationFeeInr: number;
-  approvalStatus: "PENDING_APPROVAL" | "APPROVED" | "SUSPENDED";
+  approvalStatus: "PENDING_APPROVAL" | "APPROVED" | "SUSPENDED" | "REJECTED";
   searchText: string;
   version: number;
   createdAt: string;
@@ -61,7 +61,7 @@ export interface CognitoSyncTaskRecord extends DynamoItem {
   doctorId: string;
   userId: string;
   email: string;
-  desiredAction: "ADD_DOCTOR_GROUP" | "REMOVE_DOCTOR_GROUP";
+  desiredAction: "ADD_DOCTOR_GROUP" | "REMOVE_DOCTOR_GROUP" | "GLOBAL_SIGN_OUT";
   status: "PENDING" | "RESOLVED" | "FAILED";
   attempts: number;
   lastError?: string;
@@ -231,7 +231,7 @@ export class DoctorRepository {
   async updateApprovalTransaction(params: {
     doctorId: string;
     userId: string;
-    approvalStatus: "APPROVED" | "SUSPENDED";
+    approvalStatus: "APPROVED" | "SUSPENDED" | "REJECTED";
     expectedVersion: number;
     nowIso: string;
     outboxEvent?: NotificationOutboxEventInput;
@@ -278,11 +278,164 @@ export class DoctorRepository {
     await this.db.transactWrite(ops);
   }
 
+  async updateDoctorProfileTransaction(params: {
+    doctorId: string;
+    userId: string;
+    name: string;
+    specialty: string;
+    qualifications: string;
+    experienceYears: number;
+    consultationFeeInr: number;
+    expectedVersion: number;
+    nowIso: string;
+  }): Promise<void> {
+    const cleanName = params.name.trim();
+    const cleanSpecialty = params.specialty.trim();
+    const cleanQualifications = params.qualifications.trim();
+    const nameLower = cleanName.toLowerCase();
+    const specLower = cleanSpecialty.toLowerCase();
+    const searchText = `${nameLower} ${specLower} ${cleanQualifications.toLowerCase()}`;
+
+    await this.db.transactWrite([
+      {
+        update: {
+          key: { PK: `DOCTOR#${params.doctorId}`, SK: "PROFILE" },
+          updateExpression:
+            "SET #nm = :nm, #nml = :nml, #sp = :sp, #spl = :spl, #ql = :ql, #exp = :exp, #fee = :fee, #st = :st, #g1s = :g1s, #ver = :nextVer, #upd = :upd",
+          conditionExpression: "#ver = :expectedVer",
+          expressionAttributeNames: {
+            "#nm": "name",
+            "#nml": "nameLower",
+            "#sp": "specialty",
+            "#spl": "specialtyLower",
+            "#ql": "qualifications",
+            "#exp": "experienceYears",
+            "#fee": "consultationFeeInr",
+            "#st": "searchText",
+            "#g1s": "GSI1SK",
+            "#ver": "version",
+            "#upd": "updatedAt",
+          },
+          expressionAttributeValues: {
+            ":nm": cleanName,
+            ":nml": nameLower,
+            ":sp": cleanSpecialty,
+            ":spl": specLower,
+            ":ql": cleanQualifications,
+            ":exp": params.experienceYears,
+            ":fee": params.consultationFeeInr,
+            ":st": searchText,
+            ":g1s": `SPEC#${specLower}#${nameLower}#${params.doctorId}`,
+            ":nextVer": params.expectedVersion + 1,
+            ":expectedVer": params.expectedVersion,
+            ":upd": params.nowIso,
+          },
+        },
+      },
+      {
+        update: {
+          key: { PK: `USER#${params.userId}`, SK: "PROFILE" },
+          updateExpression: "SET #nm = :nm, #g1s = :g1s, #upd = :upd",
+          conditionExpression: "attribute_exists(PK)",
+          expressionAttributeNames: {
+            "#nm": "name",
+            "#g1s": "GSI1SK",
+            "#upd": "updatedAt",
+          },
+          expressionAttributeValues: {
+            ":nm": cleanName,
+            ":g1s": `NAME#${nameLower}#${params.userId}`,
+            ":upd": params.nowIso,
+          },
+        },
+      },
+    ]);
+  }
+
+  async promoteExistingUserToDoctorTransaction(input: {
+    userId: string;
+    doctorId: string;
+    name: string;
+    email: string;
+    specialty: string;
+    qualifications: string;
+    experienceYears: number;
+    consultationFeeInr: number;
+    nowIso: string;
+  }): Promise<DoctorProfileRecord> {
+    const emailLower = input.email.trim().toLowerCase();
+    const cleanName = input.name.trim();
+    const nameLower = cleanName.toLowerCase();
+    const cleanSpecialty = input.specialty.trim();
+    const specLower = cleanSpecialty.toLowerCase();
+    const cleanQualifications = input.qualifications.trim();
+
+    const doctorItem: DoctorProfileRecord = {
+      PK: `DOCTOR#${input.doctorId}`,
+      SK: "PROFILE",
+      GSI1PK: "DOCTORS",
+      GSI1SK: `SPEC#${specLower}#${nameLower}#${input.doctorId}`,
+      GSI2PK: `DOCTOR_USER#${input.userId}`,
+      GSI2SK: "PROFILE",
+      entityKind: "DOCTOR_PROFILE",
+      doctorId: input.doctorId,
+      userId: input.userId,
+      name: cleanName,
+      nameLower,
+      email: emailLower,
+      specialty: cleanSpecialty,
+      specialtyLower: specLower,
+      qualifications: cleanQualifications,
+      experienceYears: input.experienceYears,
+      consultationFeeInr: input.consultationFeeInr,
+      approvalStatus: "APPROVED",
+      searchText: `${nameLower} ${specLower} ${cleanQualifications.toLowerCase()}`,
+      version: 1,
+      createdAt: input.nowIso,
+      updatedAt: input.nowIso,
+    };
+
+    await this.db.transactWrite([
+      {
+        update: {
+          key: { PK: `USER#${input.userId}`, SK: "PROFILE" },
+          updateExpression:
+            "SET #rl = :rl, #g1p = :g1p, #g1s = :g1s, #ap = :ap, #did = :did, #upd = :upd",
+          conditionExpression: "attribute_exists(PK)",
+          expressionAttributeNames: {
+            "#rl": "role",
+            "#g1p": "GSI1PK",
+            "#g1s": "GSI1SK",
+            "#ap": "approvalStatus",
+            "#did": "doctorId",
+            "#upd": "updatedAt",
+          },
+          expressionAttributeValues: {
+            ":rl": "DOCTOR",
+            ":g1p": "USERS#DOCTOR",
+            ":g1s": `NAME#${nameLower}#${input.userId}`,
+            ":ap": "APPROVED",
+            ":did": input.doctorId,
+            ":upd": input.nowIso,
+          },
+        },
+      },
+      {
+        put: {
+          item: doctorItem,
+          conditionExpression: "attribute_not_exists(PK)",
+        },
+      },
+    ]);
+
+    return doctorItem;
+  }
+
   async savePendingCognitoSync(input: {
     doctorId: string;
     userId: string;
     email: string;
-    desiredAction: "ADD_DOCTOR_GROUP" | "REMOVE_DOCTOR_GROUP";
+    desiredAction: "ADD_DOCTOR_GROUP" | "REMOVE_DOCTOR_GROUP" | "GLOBAL_SIGN_OUT";
     lastError: string;
     nowIso: string;
   }): Promise<CognitoSyncTaskRecord> {

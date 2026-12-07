@@ -188,6 +188,26 @@ describe("Medical Reports Upload, Promotion, Security & Scheduled Cleanup", () =
       approvalStatus: "APPROVED",
       now: nowDate,
     });
+    await usersRepo.createUserProfile({
+      userId: otherPatientCaller.userId,
+      email: otherPatientCaller.email,
+      name: "Patient Two",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "APPROVED",
+      now: nowDate,
+    });
+    await usersRepo.createUserProfile({
+      userId: adminCaller.userId,
+      email: adminCaller.email,
+      name: "Admin One",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+      now: nowDate,
+    });
 
     await doctorsRepo.onboardDoctorTransaction({
       doctorId: "doc_1",
@@ -262,6 +282,7 @@ describe("Medical Reports Upload, Promotion, Security & Scheduled Cleanup", () =
     router = createApiRouter({
       routes: createReportRoutes(reportService),
       jwtVerifier: testJwtVerifier,
+      users: usersRepo,
       corsOrigin: "http://localhost:3000",
     });
   });

@@ -1,5 +1,6 @@
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import type { APIGatewayProxyEventHeaders } from "aws-lambda";
+import type { UserRepository } from "../repositories/userRepository.js";
 import { AppError, type AuthenticatedUser, type UserRole } from "../types/common.js";
 
 export interface VerifiedJwtClaims {
@@ -127,4 +128,79 @@ export function requireRole(
       `Role ${user.role} is not authorized to access this resource`
     );
   }
+}
+
+/**
+ * Validates JWT-derived identity and role against the authoritative DynamoDB USER# profile
+ * so stale tokens are rejected immediately after suspension, rejection, or role reassignment.
+ */
+export async function verifyAuthoritativeUserRecord(
+  jwtUser: AuthenticatedUser,
+  users: UserRepository
+): Promise<AuthenticatedUser> {
+  const profile = await users.getByUserId(jwtUser.userId);
+  if (!profile) {
+    throw new AppError(
+      403,
+      "FORBIDDEN",
+      "Account profile not found or access revoked"
+    );
+  }
+  if (profile.status !== "CONFIRMED" || !profile.emailVerified) {
+    throw new AppError(403, "FORBIDDEN", "Account email verification required");
+  }
+  if (profile.approvalStatus === "SUSPENDED") {
+    throw new AppError(403, "FORBIDDEN", "Account is suspended", {
+      reason: "ACCOUNT_SUSPENDED",
+      approvalStatus: "SUSPENDED",
+    });
+  }
+  if (profile.role === "DOCTOR" && profile.approvalStatus === "REJECTED") {
+    throw new AppError(
+      403,
+      "FORBIDDEN",
+      "Doctor application was rejected by Admin",
+      {
+        reason: "DOCTOR_REJECTED",
+        approvalStatus: "REJECTED",
+      }
+    );
+  }
+  if (profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED") {
+    throw new AppError(
+      403,
+      "FORBIDDEN",
+      "Doctor account requires Admin approval",
+      {
+        reason: "DOCTOR_PENDING_APPROVAL",
+        approvalStatus: "PENDING_APPROVAL",
+      }
+    );
+  }
+  if (
+    profile.role !== "DOCTOR" &&
+    profile.approvalStatus !== "ACTIVE" &&
+    profile.approvalStatus !== "APPROVED"
+  ) {
+    throw new AppError(403, "FORBIDDEN", "Account access is restricted");
+  }
+  if (profile.role !== jwtUser.role) {
+    throw new AppError(
+      403,
+      "FORBIDDEN",
+      "Session role no longer matches authoritative account role; sign in again",
+      {
+        reason: "ROLE_CHANGED",
+        currentRole: profile.role,
+      }
+    );
+  }
+
+  return {
+    userId: profile.userId,
+    email: profile.email,
+    role: profile.role,
+    groups: [profile.role],
+    ...(profile.doctorId ? { doctorId: profile.doctorId } : {}),
+  };
 }

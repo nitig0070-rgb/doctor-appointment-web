@@ -70,6 +70,7 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
       cognito,
       audit,
       rateLimiter,
+      jwtVerifier: cognito,
       sessionEncryptionKey: TEST_SESSION_KEY,
       nowSeconds: () => cognito.currentTimeEpoch,
     });
@@ -83,6 +84,7 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
     router = createApiRouter({
       routes: createAuthRoutes(authService),
       jwtVerifier: cognito,
+      users,
       corsOrigin: "http://localhost:3000",
     });
   });
@@ -753,5 +755,141 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
     const body = JSON.parse(verifyRes.body);
     expect(body.user.role).toBe("DOCTOR");
     expect(body.user.doctorId).toBe(docProfile!.doctorId);
+  });
+
+  it("blocks POST /auth/refresh and active JWTs for rejected doctors, suspended users, and pending doctors", async () => {
+    // Onboard + approve doctor, then log in to obtain live access + refresh tokens
+    const { doctor } = await doctorService.createDoctorByAdmin(
+      {
+        userId: "admin-1",
+        email: "admin@example.com",
+        role: "ADMIN",
+        groups: ["ADMIN"],
+      },
+      {
+        name: "Dr. Refresh Check",
+        email: "dr.refresh@example.com",
+        specialty: "Medicine",
+        qualifications: "MBBS",
+        experienceYears: 5,
+        consultationFeeInr: 600,
+      },
+      { ipAddress: "127.0.0.1", requestId: "req-onboard-rf" }
+    );
+    await doctorService.updateDoctorApproval(
+      {
+        userId: "admin-1",
+        email: "admin@example.com",
+        role: "ADMIN",
+        groups: ["ADMIN"],
+      },
+      doctor.doctorId,
+      { approvalStatus: "APPROVED" },
+      { ipAddress: "127.0.0.1", requestId: "req-app-rf" }
+    );
+
+    const reqRes = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "dr.refresh@example.com" })
+    );
+    const { challengeId } = JSON.parse(reqRes.body) as { challengeId: string };
+    const docOtp = cognito.emailProvider.extractLatestOtp("dr.refresh@example.com")!;
+    const verRes = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "dr.refresh@example.com",
+        otp: docOtp,
+      })
+    );
+    expect(verRes.statusCode).toBe(200);
+    const docTokens = JSON.parse(verRes.body) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+
+    // Admin rejects doctor -> active access token fails /me (403) & refresh token revoked (401)
+    await doctorService.updateDoctorApproval(
+      {
+        userId: "admin-1",
+        email: "admin@example.com",
+        role: "ADMIN",
+        groups: ["ADMIN"],
+      },
+      doctor.doctorId,
+      { approvalStatus: "REJECTED", reason: "License expired" },
+      { ipAddress: "127.0.0.1", requestId: "req-rej-rf" }
+    );
+
+    const rejectedMe = await router(
+      apiEvent("GET", "/me", undefined, {
+        Authorization: `Bearer ${docTokens.accessToken}`,
+      })
+    );
+    expect(rejectedMe.statusCode).toBe(403);
+    expect(JSON.parse(rejectedMe.body).error.details?.reason).toBe("DOCTOR_REJECTED");
+
+    const rejectedRevokedRefresh = await router(
+      apiEvent("POST", "/auth/refresh", { refreshToken: docTokens.refreshToken })
+    );
+    expect(rejectedRevokedRefresh.statusCode).toBe(401);
+
+    // Simulate pre-revocation refresh attempt for rejected doctor -> 403 DOCTOR_REJECTED + revokes token
+    cognito.refreshStore.set("rtk-rej-race", "dr.refresh@example.com");
+    const rejectedRaceRefresh = await router(
+      apiEvent("POST", "/auth/refresh", { refreshToken: "rtk-rej-race" })
+    );
+    expect(rejectedRaceRefresh.statusCode).toBe(403);
+    expect(JSON.parse(rejectedRaceRefresh.body).error.details?.reason).toBe("DOCTOR_REJECTED");
+    expect(cognito.refreshStore.has("rtk-rej-race")).toBe(false);
+
+    // Suspended patient refresh attempt -> 403 ACCOUNT_SUSPENDED + revokes token
+    await users.createUserProfile({
+      userId: "pat-rf-susp",
+      name: "Suspended Pat",
+      email: "pat.susp@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "SUSPENDED",
+    });
+    cognito.seedConfirmedUser({
+      sub: "pat-rf-susp",
+      email: "pat.susp@example.com",
+      name: "Suspended Pat",
+      groups: ["PATIENT"],
+    });
+    cognito.refreshStore.set("rtk-pat-susp", "pat.susp@example.com");
+    const suspRefresh = await router(
+      apiEvent("POST", "/auth/refresh", { refreshToken: "rtk-pat-susp" })
+    );
+    expect(suspRefresh.statusCode).toBe(403);
+    expect(JSON.parse(suspRefresh.body).error.details?.reason).toBe("ACCOUNT_SUSPENDED");
+    expect(cognito.refreshStore.has("rtk-pat-susp")).toBe(false);
+
+    // Pending doctor refresh attempt -> 403 DOCTOR_PENDING_APPROVAL
+    await users.createUserProfile({
+      userId: "doc-rf-pend",
+      name: "Pending Doc",
+      email: "doc.pend@example.com",
+      role: "DOCTOR",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "PENDING_APPROVAL",
+      doctorId: "doc-pend-rf",
+    });
+    cognito.seedConfirmedUser({
+      sub: "doc-rf-pend",
+      email: "doc.pend@example.com",
+      name: "Pending Doc",
+      groups: ["DOCTOR"],
+      doctorId: "doc-pend-rf",
+    });
+    cognito.refreshStore.set("rtk-doc-pend", "doc.pend@example.com");
+    const pendRefresh = await router(
+      apiEvent("POST", "/auth/refresh", { refreshToken: "rtk-doc-pend" })
+    );
+    expect(pendRefresh.statusCode).toBe(403);
+    expect(JSON.parse(pendRefresh.body).error.details?.reason).toBe(
+      "DOCTOR_PENDING_APPROVAL"
+    );
   });
 });
