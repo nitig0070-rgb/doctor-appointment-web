@@ -226,6 +226,22 @@ export function LoginOtpForm({
 
       {challengeId ? (
         <form onSubmit={handleVerifyOtp} className="mt-5 space-y-4 border-t border-slate-200 pt-5">
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+            <p className="font-semibold">Didn&apos;t receive the OTP?</p>
+            <p className="mt-1">
+              Check your <span className="font-semibold">Spam or Junk</span> folder. Login OTPs are
+              only sent for confirmed emails
+              {isDoctorPortal ? " after administrator approval" : ""}.{" "}
+              {!isAdminPortal ? (
+                <Link
+                  href={isDoctorPortal ? "/doctor/register" : "/register"}
+                  className="font-semibold text-sky-700 underline"
+                >
+                  {isDoctorPortal ? "Confirm doctor registration" : "Confirm registration first"}
+                </Link>
+              ) : null}
+            </p>
+          </div>
           <div>
             <label htmlFor="login-otp" className="block text-xs font-semibold text-slate-700">
               6-digit verification OTP

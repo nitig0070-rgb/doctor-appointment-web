@@ -13,7 +13,7 @@ describe("AwsSesEmailProvider & AwsCognitoAuthProvider SDK wrappers", () => {
     const sendMock = vi.fn().mockResolvedValueOnce({});
     const provider = new AwsSesEmailProvider({
       region: "ap-south-1",
-      fromEmail: "noreply@example.com",
+      fromEmail: "otp-sender@clinic.test",
       client: { send: sendMock } as unknown as Pick<SESClient, "send">,
     });
 

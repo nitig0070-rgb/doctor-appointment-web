@@ -115,8 +115,13 @@ export class AuthService {
     }
   }
 
-  private async enforceEmailCooldown(emailHash: string, nowEpoch: number): Promise<void> {
-    const existing = await this.deps.users.getOtpCooldown(emailHash);
+  private async enforceEmailCooldown(
+    flow: "register-resend" | "login-otp",
+    emailHash: string,
+    nowEpoch: number
+  ): Promise<void> {
+    const scopedEmailHash = `${flow}:${emailHash}`;
+    const existing = await this.deps.users.getOtpCooldown(scopedEmailHash);
     if (existing && nowEpoch - existing.lastSentAt < OTP_COOLDOWN_SECONDS) {
       const retryAfterSeconds = Math.max(
         OTP_COOLDOWN_SECONDS - (nowEpoch - existing.lastSentAt),
@@ -129,7 +134,45 @@ export class AuthService {
         { retryAfterSeconds }
       );
     }
-    await this.deps.users.setOtpCooldown(emailHash, nowEpoch, OTP_COOLDOWN_SECONDS);
+    await this.deps.users.setOtpCooldown(scopedEmailHash, nowEpoch, OTP_COOLDOWN_SECONDS);
+  }
+
+  private async runCognitoDelivery<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (err) {
+      const errName = (err as { name?: string })?.name ?? "";
+      const errMessage = (err as { message?: string })?.message ?? "";
+      if (/SES_FROM_EMAIL/i.test(errMessage)) {
+        throw new AppError(
+          500,
+          "INTERNAL_ERROR",
+          "OTP email configuration error: set SES_FROM_EMAIL to a sender address verified in Amazon SES."
+        );
+      }
+      if (errName === "LimitExceededException" || errName === "TooManyRequestsException") {
+        throw new AppError(
+          429,
+          "TOO_MANY_REQUESTS",
+          "Email verification rate limit reached. Please wait a few minutes before requesting another code.",
+          { retryAfterSeconds: OTP_COOLDOWN_SECONDS }
+        );
+      }
+      if (
+        errName === "CodeDeliveryFailureException" ||
+        errName === "MessageRejected" ||
+        (errName === "InvalidParameterException" &&
+          /not verified|sandbox|delivery|ses|email/i.test(errMessage))
+      ) {
+        throw new AppError(
+          400,
+          "BAD_REQUEST",
+          "Verification email could not be delivered. Confirm your email address is valid and authorized if email sending is in sandbox mode.",
+          { reason: "EMAIL_DELIVERY_FAILED" }
+        );
+      }
+      throw err;
+    }
   }
 
   private async enforceRegisterRateLimits(
@@ -179,11 +222,13 @@ export class AuthService {
 
     const existing = await this.deps.users.getByEmail(input.email);
     if (!existing) {
-      const { userSub } = await this.deps.cognito.signUp({
-        email: input.email,
-        name: input.name,
-        password: generateInternalCognitoPassword(),
-      });
+      const { userSub } = await this.runCognitoDelivery(() =>
+        this.deps.cognito.signUp({
+          email: input.email,
+          name: input.name,
+          password: generateInternalCognitoPassword(),
+        })
+      );
 
       await this.deps.users.createUserProfile({
         userId: userSub,
@@ -209,7 +254,9 @@ export class AuthService {
       });
     } else if (existing.status === "UNCONFIRMED" && existing.role === "PATIENT") {
       // Allow re-submitting registration for unconfirmed patient accounts under the symmetric cooldown
-      await this.deps.cognito.resendConfirmationCode({ email: input.email });
+      await this.runCognitoDelivery(() =>
+        this.deps.cognito.resendConfirmationCode({ email: input.email })
+      );
     }
 
     // Uniform response avoids account enumeration during registration
@@ -250,11 +297,13 @@ export class AuthService {
 
     const existing = await this.deps.users.getByEmail(input.email);
     if (!existing) {
-      const { userSub } = await this.deps.cognito.signUp({
-        email: input.email,
-        name: input.name,
-        password: generateInternalCognitoPassword(),
-      });
+      const { userSub } = await this.runCognitoDelivery(() =>
+        this.deps.cognito.signUp({
+          email: input.email,
+          name: input.name,
+          password: generateInternalCognitoPassword(),
+        })
+      );
 
       const doctorId = `doc-${randomUUID()}`;
       await this.deps.doctors.onboardDoctorTransaction({
@@ -290,7 +339,9 @@ export class AuthService {
         now: new Date(nowEpoch * 1000),
       });
     } else if (existing.status === "UNCONFIRMED" && existing.role === "DOCTOR") {
-      await this.deps.cognito.resendConfirmationCode({ email: input.email });
+      await this.runCognitoDelivery(() =>
+        this.deps.cognito.resendConfirmationCode({ email: input.email })
+      );
     }
 
     return {
@@ -407,11 +458,13 @@ export class AuthService {
       identifier: meta.ipAddress,
       nowSeconds: nowEpoch,
     });
-    await this.enforceEmailCooldown(emailHash, nowEpoch);
+    await this.enforceEmailCooldown("register-resend", emailHash, nowEpoch);
 
     const existing = await this.deps.users.getByEmail(input.email);
     if (existing && existing.status === "UNCONFIRMED") {
-      await this.deps.cognito.resendConfirmationCode({ email: input.email });
+      await this.runCognitoDelivery(() =>
+        this.deps.cognito.resendConfirmationCode({ email: input.email })
+      );
     }
 
     return {
@@ -439,7 +492,7 @@ export class AuthService {
       identifier: meta.ipAddress,
       nowSeconds: nowEpoch,
     });
-    await this.enforceEmailCooldown(emailHash, nowEpoch);
+    await this.enforceEmailCooldown("login-otp", emailHash, nowEpoch);
 
     const challengeId = randomUUID();
     try {
@@ -455,9 +508,11 @@ export class AuthService {
         profile.approvalStatus !== "REJECTED";
 
       if (eligible) {
-        const { session } = await this.deps.cognito.initiateCustomAuth({
-          email: input.email,
-        });
+        const { session } = await this.runCognitoDelivery(() =>
+          this.deps.cognito.initiateCustomAuth({
+            email: input.email,
+          })
+        );
         const encryptedSession = encryptSessionToken(session, this.sessionEncryptionKey);
         const expiresAt = nowEpoch + OTP_TTL_SECONDS;
 

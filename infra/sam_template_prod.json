@@ -15,7 +15,7 @@
     },
     "SesFromEmail": {
       "Type": "String",
-      "Default": "noreply@example.com"
+      "Description": "Verified SES sender email used for login OTP delivery; required"
     },
     "SesIdentityArn": {
       "Type": "String",

@@ -131,6 +131,51 @@ describe("Cognito Custom Auth & PreSignUp triggers", () => {
     expect(expiredVerify.response.answerCorrect).toBe(false);
   });
 
+  it("CreateAuthChallenge reports an unverified SES sender as a clear configuration error", async () => {
+    const createHandler = createAuthChallengeHandler({
+      emailProvider: {
+        sendEmail: async () => {
+          const error = new Error("Email address is not verified.");
+          error.name = "MessageRejected";
+          throw error;
+        },
+      },
+      hmacSecret: TEST_HMAC_SECRET,
+    });
+
+    await expect(
+      createHandler({
+        request: {
+          challengeName: "CUSTOM_CHALLENGE",
+          userAttributes: { email: "patient@example.com" },
+          session: [],
+        },
+        response: {},
+      } as unknown as CreateAuthChallengeTriggerEvent)
+    ).rejects.toThrow(/SES_FROM_EMAIL is not verified in Amazon SES/);
+  });
+
+  it("CreateAuthChallenge reports a missing SES sender as a clear configuration error", async () => {
+    const previousFromEmail = process.env.SES_FROM_EMAIL;
+    delete process.env.SES_FROM_EMAIL;
+    try {
+      const createHandler = createAuthChallengeHandler({ hmacSecret: TEST_HMAC_SECRET });
+      await expect(
+        createHandler({
+          request: {
+            challengeName: "CUSTOM_CHALLENGE",
+            userAttributes: { email: "patient@example.com" },
+            session: [],
+          },
+          response: {},
+        } as unknown as CreateAuthChallengeTriggerEvent)
+      ).rejects.toThrow(/SES_FROM_EMAIL must be configured with a verified SES sender/);
+    } finally {
+      if (previousFromEmail === undefined) delete process.env.SES_FROM_EMAIL;
+      else process.env.SES_FROM_EMAIL = previousFromEmail;
+    }
+  });
+
   afterEach(() => {
     delete process.env.OTP_HMAC_SECRET;
     delete process.env.APP_SECRETS_ARN;

@@ -50,21 +50,30 @@ export function createAuthChallengeHandler(deps?: {
       otp,
     });
 
-    const emailProvider =
-      deps?.emailProvider ??
-      new AwsSesEmailProvider({
-        region: process.env.AWS_REGION ?? "ap-south-1",
-        fromEmail: process.env.SES_FROM_EMAIL ?? "noreply@example.com",
-      });
+    const emailProvider = deps?.emailProvider ?? createSesEmailProvider();
 
     const template = buildOtpLoginEmail({
       otp,
       expiryMinutes: Math.floor(OTP_TTL_SECONDS / 60),
     });
-    await emailProvider.sendEmail({
-      to: email,
-      ...template,
-    });
+    try {
+      await emailProvider.sendEmail({
+        to: email,
+        ...template,
+      });
+    } catch (err) {
+      const error = err as { name?: string; message?: string };
+      const message = error.message ?? "";
+      if (
+        error.name === "MailFromDomainNotVerifiedException" ||
+        /sender|identity|email address/i.test(message) && /not verified|unverified/i.test(message)
+      ) {
+        throw new Error(
+          "SES_FROM_EMAIL is not verified in Amazon SES; configure a verified sender address before login OTPs can be sent"
+        );
+      }
+      throw err;
+    }
 
     event.response.publicChallengeParameters = {
       emailHint: maskEmail(email),
@@ -78,6 +87,23 @@ export function createAuthChallengeHandler(deps?: {
     event.response.challengeMetadata = "EMAIL_OTP_CHALLENGE";
     return event;
   };
+}
+
+function createSesEmailProvider(): EmailProvider {
+  const fromEmail = (process.env.SES_FROM_EMAIL ?? "").trim().toLowerCase();
+  if (
+    !/^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/.test(fromEmail) ||
+    fromEmail.endsWith("@example.com")
+  ) {
+    throw new Error(
+      "SES_FROM_EMAIL must be configured with a verified SES sender address before login OTPs can be sent"
+    );
+  }
+
+  return new AwsSesEmailProvider({
+    region: process.env.AWS_REGION ?? "ap-south-1",
+    fromEmail,
+  });
 }
 
 export const handler = createAuthChallengeHandler();

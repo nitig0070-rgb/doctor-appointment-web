@@ -32,7 +32,7 @@ npm run test
    ```powershell
    winget install Amazon.SAM-CLI
    ```
-3. **Verify your Amazon SES sender identity (`SesFromEmail`)** in `ap-south-1`. Note that while your AWS account is in **Amazon SES Sandbox**, SES also requires each test recipient email address to be verified in SES Identities; passing `-SesIdentityArn "arn:aws:ses:<region>:<account>:identity/<SesFromEmail>"` upgrades Cognito sign-up confirmation emails from Cognito's 50/day default sender to SES.
+3. **Verify your Amazon SES sender identity (`SesFromEmail`)** in `ap-south-1`. Login OTPs for both web and mobile are sent by the shared backend through SES, so this must be a real verified address. While your AWS account is in **Amazon SES Sandbox**, SES also requires each test recipient email address to be verified in SES Identities; passing `-SesIdentityArn "arn:aws:ses:<region>:<account>:identity/<SesFromEmail>"` upgrades Cognito sign-up confirmation emails from Cognito's 50/day default sender to SES.
 4. **Provision the KMS-encrypted Secrets Manager secret** (never commit secrets or rely on CloudFormation `NoEcho` alone):
    ```powershell
    cd C:\Users\Pc\Documents\Doctor-Appointment-System\doctor-appointment-web\infra

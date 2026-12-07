@@ -69,9 +69,14 @@ export function RegistrationConfirmStep({
 
   return (
     <form onSubmit={handleConfirm} className="mt-5 space-y-4">
-      <p className="text-xs text-slate-700">
-        Verifying <span className="font-semibold">{email}</span>
-      </p>
+      <div className="space-y-1 text-xs text-slate-700">
+        <p>
+          Verifying <span className="font-semibold">{email}</span>
+        </p>
+        <p className="text-slate-600">
+          Check your Inbox and Spam/Junk folder for the 6-digit verification email.
+        </p>
+      </div>
       <div>
         <label htmlFor="reg-code" className="block text-xs font-semibold text-slate-700">
           6-digit email verification code

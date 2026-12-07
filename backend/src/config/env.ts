@@ -9,7 +9,7 @@ const envSchema = z.object({
   REPORTS_BUCKET_NAME: z.string().optional().default(""),
   COGNITO_USER_POOL_ID: z.string().optional().default(""),
   COGNITO_CLIENT_ID: z.string().optional().default(""),
-  SES_FROM_EMAIL: z.string().optional().default("noreply@example.com"),
+  SES_FROM_EMAIL: z.string().optional().default(""),
   ALLOWED_CORS_ORIGIN: z.string().min(1).default("http://localhost:3000"),
   RAZORPAY_KEY_ID: z.string().optional().default(""),
   RAZORPAY_KEY_SECRET: z.string().optional().default(""),
