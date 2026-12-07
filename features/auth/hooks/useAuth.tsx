@@ -18,6 +18,7 @@ import type {
   AuthoritativeUserProfile,
   ConfirmRegistrationRequest,
   ConfirmRegistrationResponse,
+  DoctorRegisterRequest,
   OtpRequestPayload,
   OtpRequestResponse,
   OtpVerifyPayload,
@@ -37,6 +38,7 @@ export interface AuthContextValue {
   sessionEndReason: SessionEndReason | null;
   accountRestriction: AccountRestrictionInfo | null;
   register: (input: RegisterRequest) => Promise<RegisterResponse>;
+  registerDoctor: (input: DoctorRegisterRequest) => Promise<RegisterResponse>;
   confirmRegistration: (
     input: ConfirmRegistrationRequest
   ) => Promise<ConfirmRegistrationResponse>;
@@ -172,6 +174,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionEndReason,
       accountRestriction,
       register: authApi.register,
+      registerDoctor: authApi.registerDoctor,
       confirmRegistration: authApi.confirmRegistration,
       resendRegistrationCode: authApi.resendRegistrationCode,
       requestLoginOtp: authApi.requestLoginOtp,

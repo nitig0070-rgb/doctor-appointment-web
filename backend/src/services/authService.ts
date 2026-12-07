@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { RateLimiter } from "../middleware/rateLimit.js";
 import type { CognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
 import type { AuditRepository } from "../repositories/auditRepository.js";
+import type { DoctorRepository } from "../repositories/doctorRepository.js";
 import type { UserProfileRecord, UserRepository } from "../repositories/userRepository.js";
 import {
   OTP_COOLDOWN_SECONDS,
@@ -29,6 +30,17 @@ export const registerSchema = z
   .object({
     name: safeTextSchema({ field: "name", min: 2, max: 80 }),
     email: emailInputSchema,
+  })
+  .strict();
+
+export const doctorRegisterSchema = z
+  .object({
+    name: safeTextSchema({ field: "name", min: 2, max: 80 }),
+    email: emailInputSchema,
+    specialty: safeTextSchema({ field: "specialty", min: 2, max: 60 }),
+    qualifications: safeTextSchema({ field: "qualifications", min: 2, max: 120 }),
+    experienceYears: z.coerce.number().int().min(0).max(70),
+    consultationFeeInr: z.coerce.number().int().min(50).max(50000),
   })
   .strict();
 
@@ -72,6 +84,7 @@ export class AuthService {
   constructor(
     private readonly deps: {
       users: UserRepository;
+      doctors?: DoctorRepository;
       cognito: CognitoAuthProvider;
       audit: AuditRepository;
       rateLimiter: RateLimiter;
@@ -117,6 +130,28 @@ export class AuthService {
     await this.deps.users.setOtpCooldown(emailHash, nowEpoch, OTP_COOLDOWN_SECONDS);
   }
 
+  private async enforceRegisterRateLimits(
+    ipAddress: string,
+    emailHash: string,
+    nowEpoch: number
+  ): Promise<void> {
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-register-ip", maxRequests: 10, windowSeconds: 900 },
+      identifier: ipAddress,
+      nowSeconds: nowEpoch,
+    });
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-register-email", maxRequests: 5, windowSeconds: 900 },
+      identifier: emailHash,
+      nowSeconds: nowEpoch,
+    });
+    await this.deps.rateLimiter.enforce({
+      policy: { scope: "auth-register-cooldown", maxRequests: 2, windowSeconds: OTP_COOLDOWN_SECONDS },
+      identifier: emailHash,
+      nowSeconds: nowEpoch,
+    });
+  }
+
   async register(
     rawBody: unknown,
     meta: { ipAddress: string; requestId: string }
@@ -129,16 +164,7 @@ export class AuthService {
     const nowEpoch = this.nowEpoch();
     const emailHash = hashEmailIdentifier(input.email);
 
-    await this.deps.rateLimiter.enforce({
-      policy: { scope: "auth-register-ip", maxRequests: 10, windowSeconds: 900 },
-      identifier: meta.ipAddress,
-      nowSeconds: nowEpoch,
-    });
-    await this.deps.rateLimiter.enforce({
-      policy: { scope: "auth-register-email", maxRequests: 5, windowSeconds: 900 },
-      identifier: emailHash,
-      nowSeconds: nowEpoch,
-    });
+    await this.enforceRegisterRateLimits(meta.ipAddress, emailHash, nowEpoch);
 
     const existing = await this.deps.users.getByEmail(input.email);
     if (!existing) {
@@ -170,6 +196,9 @@ export class AuthService {
         requestId: meta.requestId,
         now: new Date(nowEpoch * 1000),
       });
+    } else if (existing.status === "UNCONFIRMED" && existing.role === "PATIENT") {
+      // Allow re-submitting registration for unconfirmed patient accounts under the symmetric cooldown
+      await this.deps.cognito.resendConfirmationCode({ email: input.email });
     }
 
     // Uniform response avoids account enumeration during registration
@@ -180,14 +209,93 @@ export class AuthService {
     };
   }
 
-  async confirmRegistration(
+  async registerDoctor(
     rawBody: unknown,
     meta: { ipAddress: string; requestId: string }
   ): Promise<{
-    confirmed: true;
-    role: "PATIENT";
-    nextStep: "LOGIN_WITH_OTP";
+    status: "CONFIRMATION_REQUIRED";
+    email: string;
+    message: string;
   }> {
+    if (!this.deps.doctors) {
+      throw new AppError(500, "INTERNAL_ERROR", "Doctor repository is not configured");
+    }
+
+    const input = doctorRegisterSchema.parse(rawBody);
+    const nowEpoch = this.nowEpoch();
+    const nowIso = new Date(nowEpoch * 1000).toISOString();
+    const emailHash = hashEmailIdentifier(input.email);
+
+    await this.enforceRegisterRateLimits(meta.ipAddress, emailHash, nowEpoch);
+
+    const existing = await this.deps.users.getByEmail(input.email);
+    if (!existing) {
+      const { userSub } = await this.deps.cognito.signUp({
+        email: input.email,
+        name: input.name,
+        password: generateInternalCognitoPassword(),
+      });
+
+      const doctorId = `doc-${randomUUID()}`;
+      await this.deps.doctors.onboardDoctorTransaction({
+        userId: userSub,
+        doctorId,
+        name: input.name,
+        email: input.email,
+        specialty: input.specialty,
+        qualifications: input.qualifications,
+        experienceYears: input.experienceYears,
+        consultationFeeInr: input.consultationFeeInr,
+        nowIso,
+        status: "UNCONFIRMED",
+        emailVerified: false,
+      });
+
+      await this.deps.audit.record({
+        actorId: userSub,
+        actorRole: "DOCTOR",
+        action: "DOCTOR_REGISTERED",
+        entityType: "DOCTOR",
+        entityId: doctorId,
+        after: {
+          doctorId,
+          userId: userSub,
+          specialty: input.specialty,
+          status: "UNCONFIRMED",
+          emailVerified: false,
+          approvalStatus: "PENDING_APPROVAL",
+        },
+        ipAddress: meta.ipAddress,
+        requestId: meta.requestId,
+        now: new Date(nowEpoch * 1000),
+      });
+    } else if (existing.status === "UNCONFIRMED" && existing.role === "DOCTOR") {
+      await this.deps.cognito.resendConfirmationCode({ email: input.email });
+    }
+
+    return {
+      status: "CONFIRMATION_REQUIRED",
+      email: maskEmail(input.email),
+      message: "If eligible, a verification code has been sent to your email.",
+    };
+  }
+
+  async confirmRegistration(
+    rawBody: unknown,
+    meta: { ipAddress: string; requestId: string }
+  ): Promise<
+    | {
+        confirmed: true;
+        role: "PATIENT";
+        nextStep: "LOGIN_WITH_OTP";
+      }
+    | {
+        confirmed: true;
+        role: "DOCTOR";
+        approvalStatus: "PENDING_APPROVAL";
+        nextStep: "ADMIN_APPROVAL_REQUIRED";
+      }
+  > {
     const input = confirmRegistrationSchema.parse(rawBody);
     const nowEpoch = this.nowEpoch();
     const emailHash = hashEmailIdentifier(input.email);
@@ -207,13 +315,42 @@ export class AuthService {
       throw new AppError(401, "UNAUTHORIZED", "Invalid or expired verification code");
     }
 
-    // Always assign PATIENT group server-side for self-registration
+    const user = await this.deps.users.getByEmail(input.email);
+    if (user?.role === "DOCTOR") {
+      // Doctor self-registration stays PENDING_APPROVAL until Admin approves; never grant DOCTOR group early.
+      await this.deps.users.markEmailConfirmed(user.userId, new Date(nowEpoch * 1000));
+      await this.deps.audit.record({
+        actorId: user.userId,
+        actorRole: "DOCTOR",
+        action: "USER_EMAIL_CONFIRMED",
+        entityType: "USER",
+        entityId: user.userId,
+        before: { status: user.status, emailVerified: user.emailVerified },
+        after: {
+          status: "CONFIRMED",
+          emailVerified: true,
+          role: "DOCTOR",
+          approvalStatus: user.approvalStatus,
+        },
+        ipAddress: meta.ipAddress,
+        requestId: meta.requestId,
+        now: new Date(nowEpoch * 1000),
+      });
+
+      return {
+        confirmed: true,
+        role: "DOCTOR",
+        approvalStatus: "PENDING_APPROVAL",
+        nextStep: "ADMIN_APPROVAL_REQUIRED",
+      };
+    }
+
+    // Always assign PATIENT group server-side for patient self-registration
     await this.deps.cognito.addUserToGroup({
       username: input.email,
       group: "PATIENT",
     });
 
-    const user = await this.deps.users.getByEmail(input.email);
     if (user) {
       await this.deps.users.markEmailConfirmed(user.userId, new Date(nowEpoch * 1000));
       await this.deps.audit.record({

@@ -52,6 +52,7 @@ describe("AwsSesEmailProvider & AwsCognitoAuthProvider SDK wrappers", () => {
     sendMock.mockResolvedValueOnce({
       User: { Attributes: [{ Name: "sub", Value: "sub-doc-1" }] },
     });
+    sendMock.mockResolvedValueOnce({});
     expect(
       await cognito.adminCreateUser({ email: "doc@b.com", name: "Dr. One" })
     ).toEqual({ userSub: "sub-doc-1", created: true });
@@ -61,8 +62,10 @@ describe("AwsSesEmailProvider & AwsCognitoAuthProvider SDK wrappers", () => {
     });
     sendMock.mockRejectedValueOnce(existsErr);
     sendMock.mockResolvedValueOnce({
+      UserStatus: "FORCE_CHANGE_PASSWORD",
       UserAttributes: [{ Name: "sub", Value: "sub-doc-1" }],
     });
+    sendMock.mockResolvedValueOnce({});
     expect(
       await cognito.adminCreateUser({ email: "doc@b.com", name: "Dr. One" })
     ).toEqual({ userSub: "sub-doc-1", created: false });

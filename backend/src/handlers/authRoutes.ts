@@ -22,6 +22,19 @@ export function createAuthRoutes(authService: AuthService): RouteDefinition[] {
     },
     {
       method: "POST",
+      path: "/auth/doctor/register",
+      authRequired: false,
+      handler: async (ctx) => {
+        const body = parseJsonBody(ctx.event, anyObjectSchema);
+        const result = await authService.registerDoctor(body, {
+          ipAddress: extractClientIp(ctx.event),
+          requestId: ctx.requestId,
+        });
+        return { statusCode: 201, body: result };
+      },
+    },
+    {
+      method: "POST",
       path: "/auth/register/confirm",
       authRequired: false,
       handler: async (ctx) => {
@@ -35,7 +48,33 @@ export function createAuthRoutes(authService: AuthService): RouteDefinition[] {
     },
     {
       method: "POST",
+      path: "/auth/doctor/register/confirm",
+      authRequired: false,
+      handler: async (ctx) => {
+        const body = parseJsonBody(ctx.event, anyObjectSchema);
+        const result = await authService.confirmRegistration(body, {
+          ipAddress: extractClientIp(ctx.event),
+          requestId: ctx.requestId,
+        });
+        return { statusCode: 200, body: result };
+      },
+    },
+    {
+      method: "POST",
       path: "/auth/register/resend",
+      authRequired: false,
+      handler: async (ctx) => {
+        const body = parseJsonBody(ctx.event, anyObjectSchema);
+        const result = await authService.resendRegistrationCode(body, {
+          ipAddress: extractClientIp(ctx.event),
+          requestId: ctx.requestId,
+        });
+        return { statusCode: 200, body: result };
+      },
+    },
+    {
+      method: "POST",
+      path: "/auth/doctor/register/resend",
       authRequired: false,
       handler: async (ctx) => {
         const body = parseJsonBody(ctx.event, anyObjectSchema);

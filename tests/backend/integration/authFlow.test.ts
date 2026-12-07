@@ -4,8 +4,10 @@ import { createAuthRoutes } from "../../../backend/src/handlers/authRoutes.js";
 import { createApiRouter } from "../../../backend/src/middleware/http.js";
 import { RateLimiter } from "../../../backend/src/middleware/rateLimit.js";
 import { AuditRepository } from "../../../backend/src/repositories/auditRepository.js";
+import { DoctorRepository } from "../../../backend/src/repositories/doctorRepository.js";
 import { UserRepository } from "../../../backend/src/repositories/userRepository.js";
 import { AuthService } from "../../../backend/src/services/authService.js";
+import { DoctorService } from "../../../backend/src/services/doctorService.js";
 import { InMemoryDynamoDbAdapter } from "../helpers/inMemoryDynamo.js";
 import { LocalCognitoTestHarness } from "../helpers/mockCognitoAndEmail.js";
 
@@ -51,20 +53,31 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
   let db: InMemoryDynamoDbAdapter;
   let cognito: LocalCognitoTestHarness;
   let users: UserRepository;
+  let doctors: DoctorRepository;
+  let doctorService: DoctorService;
   let router: ReturnType<typeof createApiRouter>;
 
   beforeEach(() => {
     db = new InMemoryDynamoDbAdapter();
     cognito = new LocalCognitoTestHarness(TEST_HMAC_SECRET);
     users = new UserRepository(db);
+    doctors = new DoctorRepository(db);
     const audit = new AuditRepository(db);
     const rateLimiter = new RateLimiter(db);
     const authService = new AuthService({
       users,
+      doctors,
       cognito,
       audit,
       rateLimiter,
       sessionEncryptionKey: TEST_SESSION_KEY,
+      nowSeconds: () => cognito.currentTimeEpoch,
+    });
+    doctorService = new DoctorService({
+      doctors,
+      users,
+      cognito,
+      audit,
       nowSeconds: () => cognito.currentTimeEpoch,
     });
     router = createApiRouter({
@@ -583,5 +596,162 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
     expect(resend3.statusCode).toBe(200);
     const newCode = cognito.emailProvider.extractLatestOtp("sita@example.com")!;
     expect(newCode).toBe("777888");
+  });
+
+  it("resends confirmation code when an unconfirmed user re-submits registration after cooldown", async () => {
+    await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Meera",
+        email: "meera@example.com",
+      })
+    );
+    const initialCode = cognito.emailProvider.extractLatestOtp("meera@example.com");
+    expect(initialCode).toBe("654321");
+
+    const again = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Meera",
+        email: "meera@example.com",
+      })
+    );
+    expect(again.statusCode).toBe(201);
+    expect(cognito.emailProvider.extractLatestOtp("meera@example.com")).toBe("777888");
+
+    // Cooldown prevents repeated resends on rapid re-registration
+    const throttled = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Meera",
+        email: "meera@example.com",
+      })
+    );
+    expect(throttled.statusCode).toBe(429);
+
+    // Symmetric anti-enumeration: confirmed accounts enforce the exact same cooldown threshold
+    await users.createUserProfile({
+      userId: "sub-confirmed-reg",
+      name: "Confirmed User",
+      email: "confirmed@example.com",
+      role: "PATIENT",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    const c1 = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Confirmed User",
+        email: "confirmed@example.com",
+      })
+    );
+    const c2 = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Confirmed User",
+        email: "confirmed@example.com",
+      })
+    );
+    const c3 = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Confirmed User",
+        email: "confirmed@example.com",
+      })
+    );
+    expect(c1.statusCode).toBe(201);
+    expect(c2.statusCode).toBe(201);
+    expect(c3.statusCode).toBe(429);
+  });
+
+  it("supports doctor self-registration in PENDING_APPROVAL until Admin approves, then allows OTP login", async () => {
+    // Reject extra privileged fields on doctor signup
+    const escalated = await router(
+      apiEvent("POST", "/auth/doctor/register", {
+        name: "Dr. Mallory",
+        email: "doc.mallory@example.com",
+        specialty: "Cardiology",
+        qualifications: "MBBS",
+        experienceYears: 5,
+        consultationFeeInr: 600,
+        approvalStatus: "APPROVED",
+      })
+    );
+    expect(escalated.statusCode).toBe(400);
+
+    const regRes = await router(
+      apiEvent("POST", "/auth/doctor/register", {
+        name: "Dr. Asha Mehta",
+        email: "dr.asha@example.com",
+        specialty: "Cardiology",
+        qualifications: "MBBS, MD",
+        experienceYears: 9,
+        consultationFeeInr: 750,
+      })
+    );
+    expect(regRes.statusCode).toBe(201);
+
+    const userProfile = await users.getByEmail("dr.asha@example.com");
+    expect(userProfile?.role).toBe("DOCTOR");
+    expect(userProfile?.status).toBe("UNCONFIRMED");
+    expect(userProfile?.approvalStatus).toBe("PENDING_APPROVAL");
+    expect(userProfile?.doctorId).toBeTruthy();
+
+    const docProfile = await doctors.getDoctorByUserId(userProfile!.userId);
+    expect(docProfile?.approvalStatus).toBe("PENDING_APPROVAL");
+    expect(docProfile?.specialty).toBe("Cardiology");
+
+    // Confirm email via verification code
+    const regCode = cognito.emailProvider.extractLatestOtp("dr.asha@example.com")!;
+    const confirmRes = await router(
+      apiEvent("POST", "/auth/doctor/register/confirm", {
+        email: "dr.asha@example.com",
+        code: regCode,
+      })
+    );
+    expect(confirmRes.statusCode).toBe(200);
+    expect(JSON.parse(confirmRes.body)).toEqual({
+      confirmed: true,
+      role: "DOCTOR",
+      approvalStatus: "PENDING_APPROVAL",
+      nextStep: "ADMIN_APPROVAL_REQUIRED",
+    });
+
+    // Pending doctor cannot initiate login OTP yet
+    const pendingOtpReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "dr.asha@example.com" })
+    );
+    expect(pendingOtpReq.statusCode).toBe(200);
+    const pendingChallengeId = JSON.parse(pendingOtpReq.body).challengeId;
+    expect(await users.getOtpSession(pendingChallengeId)).toBeNull();
+
+    // Admin approves doctor
+    await doctorService.updateDoctorApproval(
+      {
+        userId: "admin-1",
+        email: "admin@example.com",
+        role: "ADMIN",
+        groups: ["ADMIN"],
+      },
+      docProfile!.doctorId,
+      { approvalStatus: "APPROVED", reason: "Verified credentials" },
+      { ipAddress: "127.0.0.1", requestId: "req-approve-1" }
+    );
+
+    cognito.currentTimeEpoch += 65;
+    const approvedOtpReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "dr.asha@example.com" })
+    );
+    expect(approvedOtpReq.statusCode).toBe(200);
+    const { challengeId } = JSON.parse(approvedOtpReq.body);
+    expect(await users.getOtpSession(challengeId)).not.toBeNull();
+
+    const loginOtp = cognito.emailProvider.extractLatestOtp("dr.asha@example.com")!;
+    const verifyRes = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "dr.asha@example.com",
+        otp: loginOtp,
+      })
+    );
+    expect(verifyRes.statusCode).toBe(200);
+    const body = JSON.parse(verifyRes.body);
+    expect(body.user.role).toBe("DOCTOR");
+    expect(body.user.doctorId).toBe(docProfile!.doctorId);
   });
 });

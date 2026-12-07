@@ -126,6 +126,7 @@ async function createDefaultDependencies(
 
   const authService = new AuthService({
     users,
+    doctors,
     cognito,
     audit,
     rateLimiter,
@@ -251,7 +252,7 @@ export function createRestRouterHandler(
     } catch (err) {
       const requestId = event.requestContext?.requestId ?? `req-${Date.now()}`;
       const corsOrigin = deps?.corsOrigin ?? loadBackendConfig().ALLOWED_CORS_ORIGIN;
-      return toErrorResponse(err, requestId, corsOrigin);
+      return toErrorResponse(err, requestId, corsOrigin, event.headers);
     }
   };
 }

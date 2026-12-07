@@ -35,7 +35,7 @@ export class AwsSesEmailProvider implements EmailProvider {
     client?: Pick<SESClient, "send">;
   }) {
     this.client = options.client ?? new SESClient({ region: options.region });
-    this.fromEmail = options.fromEmail;
+    this.fromEmail = options.fromEmail.trim().toLowerCase();
   }
 
   async sendEmail(input: SendEmailInput): Promise<void> {

@@ -7,7 +7,12 @@ import { ApiClientError } from "../../../lib/api/client";
 import { getDefaultDashboardForRole } from "../../../lib/validation/clinic";
 import { useAuth } from "../hooks/useAuth";
 
-export function LoginOtpForm() {
+export function LoginOtpForm({
+  portal = "default",
+}: {
+  portal?: "default" | "doctor";
+}) {
+  const isDoctorPortal = portal === "doctor";
   const router = useRouter();
   const searchParams = useSearchParams();
   const {
@@ -129,9 +134,18 @@ export function LoginOtpForm() {
 
   return (
     <section className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
-      <h1 className="text-xl font-bold text-slate-900">Sign in with Email OTP</h1>
+      {isDoctorPortal ? (
+        <p className="mb-2 inline-block rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-sky-700">
+          Clinician Portal
+        </p>
+      ) : null}
+      <h1 className="text-xl font-bold text-slate-900">
+        {isDoctorPortal ? "Doctor Sign In" : "Sign in with Email OTP"}
+      </h1>
       <p className="mt-1 text-sm text-slate-600">
-        Confirmed Patients, approved Doctors, and Admins sign in using one-time email verification.
+        {isDoctorPortal
+          ? "Approved Doctors sign in using one-time email verification. Newly registered doctors require Admin approval before login OTPs are issued."
+          : "Confirmed Patients, approved Doctors, and Admins sign in using one-time email verification."}
       </p>
 
       {reasonParam === "expired" || sessionEndReason === "expired" ? (
@@ -221,12 +235,43 @@ export function LoginOtpForm() {
         </form>
       ) : null}
 
-      <p className="mt-6 text-center text-xs text-slate-600">
-        New patient?{" "}
-        <Link href="/register" className="font-semibold text-sky-700 hover:underline">
-          Register an account
-        </Link>
-      </p>
+      <div className="mt-6 space-y-2 text-center text-xs text-slate-600">
+        {isDoctorPortal ? (
+          <>
+            <p>
+              New clinician?{" "}
+              <Link href="/doctor/register" className="font-semibold text-sky-700 hover:underline">
+                Register as a Doctor
+              </Link>
+            </p>
+            <p>
+              Patient or Admin?{" "}
+              <Link href="/login" className="font-semibold text-sky-700 hover:underline">
+                General sign in
+              </Link>
+            </p>
+          </>
+        ) : (
+          <>
+            <p>
+              New patient?{" "}
+              <Link href="/register" className="font-semibold text-sky-700 hover:underline">
+                Register an account
+              </Link>
+            </p>
+            <p>
+              Clinician?{" "}
+              <Link href="/doctor/login" className="font-semibold text-sky-700 hover:underline">
+                Doctor sign in
+              </Link>
+              {" · "}
+              <Link href="/doctor/register" className="font-semibold text-sky-700 hover:underline">
+                Doctor signup
+              </Link>
+            </p>
+          </>
+        )}
+      </div>
     </section>
   );
 }

@@ -26,13 +26,50 @@ export interface RouteDefinition {
   handler: RouteHandler;
 }
 
-export function buildSecurityHeaders(corsOrigin: string): Record<string, string> {
+export function parseAllowedCorsOrigins(corsOriginConfig: string): string[] {
+  return corsOriginConfig
+    .split(",")
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
+    .filter((origin) => origin.length > 0);
+}
+
+export function resolveCorsOrigin(
+  corsOriginConfig: string,
+  requestHeaders?: Record<string, string | undefined>
+): string {
+  const allowedOrigins = parseAllowedCorsOrigins(corsOriginConfig);
+  const fallbackOrigin = allowedOrigins[0] ?? corsOriginConfig.trim();
+  if (!requestHeaders || allowedOrigins.length === 0) {
+    return fallbackOrigin;
+  }
+
+  let rawOrigin: string | undefined;
+  for (const [headerName, headerValue] of Object.entries(requestHeaders)) {
+    if (headerName.toLowerCase() === "origin" && typeof headerValue === "string") {
+      rawOrigin = headerValue;
+      break;
+    }
+  }
+
+  const normalizedOrigin = rawOrigin?.trim().replace(/\/+$/, "");
+  if (normalizedOrigin && allowedOrigins.includes(normalizedOrigin)) {
+    return normalizedOrigin;
+  }
+
+  return fallbackOrigin;
+}
+
+export function buildSecurityHeaders(
+  corsOrigin: string,
+  requestHeaders?: Record<string, string | undefined>
+): Record<string, string> {
   return {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": corsOrigin,
+    "Vary": "Origin",
+    "Access-Control-Allow-Origin": resolveCorsOrigin(corsOrigin, requestHeaders),
     "Access-Control-Allow-Headers": "Content-Type,Authorization,Idempotency-Key",
     "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
   };
@@ -94,9 +131,10 @@ function isZodError(err: unknown): err is ZodError {
 export function toErrorResponse(
   err: unknown,
   requestId: string,
-  corsOrigin: string
+  corsOrigin: string,
+  requestHeaders?: Record<string, string | undefined>
 ): APIGatewayProxyResult {
-  const headers = buildSecurityHeaders(corsOrigin);
+  const headers = buildSecurityHeaders(corsOrigin, requestHeaders);
 
   if (err instanceof AppError) {
     const payload: ApiErrorEnvelope = {
@@ -146,11 +184,15 @@ export function createApiRouter(options: {
     event: APIGatewayProxyEvent
   ): Promise<APIGatewayProxyResult> {
     const requestId = event.requestContext?.requestId ?? `req-${Date.now()}`;
-    const headers = buildSecurityHeaders(options.corsOrigin);
+    const headers = buildSecurityHeaders(options.corsOrigin, event.headers);
     const method = event.httpMethod.toUpperCase();
 
     if (method === "OPTIONS") {
-      return { statusCode: 204, headers, body: "" };
+      return {
+        statusCode: 204,
+        headers: { ...headers, "Access-Control-Max-Age": "600" },
+        body: "",
+      };
     }
 
     try {
@@ -187,7 +229,7 @@ export function createApiRouter(options: {
 
       throw new AppError(404, "NOT_FOUND", `Route not found: ${method} ${event.path}`);
     } catch (err) {
-      return toErrorResponse(err, requestId, options.corsOrigin);
+      return toErrorResponse(err, requestId, options.corsOrigin, event.headers);
     }
   };
 }

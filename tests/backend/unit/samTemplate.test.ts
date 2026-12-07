@@ -99,13 +99,28 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     const bucketProps = template.Resources.MedicalReportsBucket?.Properties as {
       VersioningConfiguration?: { Status: string };
       CorsConfiguration?: {
-        CorsRules: Array<{ AllowedHeaders: string[]; AllowedMethods: string[] }>;
+        CorsRules: Array<{
+          AllowedOrigins: unknown;
+          AllowedHeaders: string[];
+          AllowedMethods: string[];
+        }>;
       };
     };
     expect(bucketProps.VersioningConfiguration?.Status).toBe("Enabled");
+    expect(bucketProps.CorsConfiguration?.CorsRules[0]?.AllowedOrigins).toEqual({
+      "Fn::Split": [",", { Ref: "AllowedCorsOrigin" }],
+    });
     expect(bucketProps.CorsConfiguration?.CorsRules[0]?.AllowedHeaders).toContain(
       "If-None-Match"
     );
+
+    const restApiProps = template.Resources.DoctorAppointmentRestApi?.Properties as {
+      Cors?: unknown;
+      GatewayResponses?: Record<string, unknown>;
+    };
+    expect(restApiProps.Cors).toBeUndefined();
+    expect(restApiProps.GatewayResponses?.DEFAULT_4XX).toBeDefined();
+    expect(restApiProps.GatewayResponses?.DEFAULT_5XX).toBeDefined();
 
     const restProps = template.Resources.RestApiRouterFunction?.Properties as {
       Handler?: string;
@@ -154,7 +169,13 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     };
     expect(recoveryProps.Handler).toBe("handlers/paymentRecovery.handler");
     expect(recoveryProps.Timeout).toBe(30);
-    expect(recoveryProps.ReservedConcurrentExecutions).toBe(1);
+    expect(recoveryProps.ReservedConcurrentExecutions).toEqual({
+      "Fn::If": [
+        "UseReservedConcurrency",
+        { Ref: "RecoveryReservedConcurrency" },
+        { Ref: "AWS::NoValue" },
+      ],
+    });
     expect(recoveryProps.KmsKeyArn).toBeDefined();
     expect(recoveryProps.Events.RecoverySchedule?.Type).toBe("Schedule");
     expect(recoveryProps.Events.RecoverySchedule?.Properties.Schedule).toBe("rate(5 minutes)");
@@ -207,7 +228,13 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     };
     expect(notifProps.Handler).toBe("handlers/notificationRecovery.handler");
     expect(notifProps.Timeout).toBe(30);
-    expect(notifProps.ReservedConcurrentExecutions).toBe(1);
+    expect(notifProps.ReservedConcurrentExecutions).toEqual({
+      "Fn::If": [
+        "UseReservedConcurrency",
+        { Ref: "RecoveryReservedConcurrency" },
+        { Ref: "AWS::NoValue" },
+      ],
+    });
     expect(notifProps.Environment.Variables.ENABLE_NOTIFICATION_EMAILS).toBe("false");
     expect(notifProps.Environment.Variables.WEBSOCKET_ENDPOINT).toBeDefined();
     expect(notifProps.Events.NotificationRecoverySchedule?.Properties.Schedule).toBe(
@@ -228,5 +255,90 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
     expect(template.Resources.NotificationRecoveryDeadLetterAlarm?.Type).toBe(
       "AWS::CloudWatch::Alarm"
     );
+  });
+
+  it("points all Lambda functions at bundled dist-lambda/ and supports external Secrets KMS key decryption", () => {
+    const fnResources = Object.entries(template.Resources).filter(
+      ([, res]) => res.Type === "AWS::Serverless::Function"
+    );
+    expect(fnResources).toHaveLength(9);
+    for (const [, fnRes] of fnResources) {
+      expect(fnRes.Properties?.CodeUri).toBe("../backend/dist-lambda/");
+    }
+
+    const fullTemplate = template as unknown as {
+      Parameters: Record<string, { Type: string; Default?: string }>;
+      Conditions: Record<string, unknown>;
+      Outputs: Record<string, unknown>;
+    };
+    expect(fullTemplate.Parameters.AppSecretsKmsKeyArn).toMatchObject({
+      Type: "String",
+      Default: "",
+    });
+    expect(fullTemplate.Conditions.HasAppSecretsKmsKeyArn).toBeDefined();
+    expect(fullTemplate.Outputs.ApplicationKmsKeyArn).toBeDefined();
+
+    for (const secretReader of [
+      "CognitoCreateAuthChallengeFunction",
+      "CognitoVerifyAuthChallengeFunction",
+      "RestApiRouterFunction",
+      "PaymentRecoveryFunction",
+    ]) {
+      const props = template.Resources[secretReader]?.Properties as {
+        Policies: Array<{ Statement?: Array<{ Action: string[]; Resource: { "Fn::If"?: unknown[] } }> }>;
+      };
+      const decryptStmt = props.Policies.flatMap((p) => p.Statement ?? []).find((s) =>
+        s.Action.includes("kms:Decrypt")
+      );
+      expect(decryptStmt?.Resource?.["Fn::If"]?.[0]).toBe("HasAppSecretsKmsKeyArn");
+    }
+
+    expect(fullTemplate.Parameters.SesIdentityArn).toMatchObject({
+      Type: "String",
+      Default: "",
+    });
+    expect(fullTemplate.Conditions.HasSesIdentityArn).toBeDefined();
+
+    const userPoolProps = template.Resources.DoctorAppointmentUserPool?.Properties as {
+      EmailConfiguration?: { "Fn::If"?: unknown[] };
+    };
+    expect(userPoolProps.EmailConfiguration?.["Fn::If"]?.[0]).toBe("HasSesIdentityArn");
+
+    const createChallengeProps = template.Resources.CognitoCreateAuthChallengeFunction
+      ?.Properties as {
+      Policies: Array<{
+        Statement?: Array<{
+          Action: string[];
+          Resource: unknown;
+          Condition?: { StringEquals?: { "ses:FromAddress"?: unknown } };
+        }>;
+      }>;
+    };
+    const sesStmt = createChallengeProps.Policies.flatMap((p) => p.Statement ?? []).find((s) =>
+      s.Action.includes("ses:SendEmail")
+    );
+    expect(sesStmt?.Resource).toBe("*");
+    expect(sesStmt?.Condition?.StringEquals?.["ses:FromAddress"]).toEqual({
+      Ref: "SesFromEmail",
+    });
+
+    const restFnProps = template.Resources.RestApiRouterFunction?.Properties as {
+      Policies: Array<{
+        Statement?: Array<{
+          Action: string[];
+          Resource: unknown;
+          Condition?: { StringEquals?: { "ses:FromAddress"?: unknown } };
+        }>;
+      }>;
+    };
+    const restStmts = restFnProps.Policies.flatMap((p) => p.Statement ?? []);
+    const restSesStmt = restStmts.find((s) => s.Action.includes("ses:SendEmail"));
+    expect(restSesStmt?.Condition?.StringEquals?.["ses:FromAddress"]).toEqual({
+      Ref: "SesFromEmail",
+    });
+    const restCognitoStmt = restStmts.find((s) =>
+      s.Action.includes("cognito-idp:AdminCreateUser")
+    );
+    expect(restCognitoStmt?.Action).toContain("cognito-idp:AdminSetUserPassword");
   });
 });

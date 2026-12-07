@@ -3,6 +3,7 @@ import {
   AdminCreateUserCommand,
   AdminGetUserCommand,
   AdminRemoveUserFromGroupCommand,
+  AdminSetUserPasswordCommand,
   CognitoIdentityProviderClient,
   ConfirmSignUpCommand,
   InitiateAuthCommand,
@@ -10,6 +11,7 @@ import {
   RespondToAuthChallengeCommand,
   SignUpCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
+import { generateInternalCognitoPassword } from "../security/otpCrypto.js";
 import { AppError, type UserRole } from "../types/common.js";
 
 export interface AuthTokenResult {
@@ -136,6 +138,7 @@ export class AwsCognitoAuthProvider implements CognitoAuthProvider {
         new AdminCreateUserCommand({
           UserPoolId: this.userPoolId,
           Username: params.email,
+          MessageAction: "SUPPRESS",
           UserAttributes: [
             { Name: "email", Value: params.email },
             { Name: "email_verified", Value: "true" },
@@ -152,6 +155,15 @@ export class AwsCognitoAuthProvider implements CognitoAuthProvider {
           "Cognito AdminCreateUser did not return sub attribute"
         );
       }
+      // Clear FORCE_CHANGE_PASSWORD immediately so CUSTOM_AUTH email OTP can initiate
+      await this.client.send(
+        new AdminSetUserPasswordCommand({
+          UserPoolId: this.userPoolId,
+          Username: params.email,
+          Password: generateInternalCognitoPassword(),
+          Permanent: true,
+        })
+      );
       return { userSub: subAttr, created: true };
     } catch (err) {
       const errName = (err as { name?: string })?.name;
@@ -165,6 +177,16 @@ export class AwsCognitoAuthProvider implements CognitoAuthProvider {
         const subAttr = existing.UserAttributes?.find((a) => a.Name === "sub")?.Value;
         if (!subAttr) {
           throw new AppError(500, "INTERNAL_ERROR", "Existing Cognito user missing sub");
+        }
+        if (existing.UserStatus === "FORCE_CHANGE_PASSWORD") {
+          await this.client.send(
+            new AdminSetUserPasswordCommand({
+              UserPoolId: this.userPoolId,
+              Username: params.email,
+              Password: generateInternalCognitoPassword(),
+              Permanent: true,
+            })
+          );
         }
         return { userSub: subAttr, created: false };
       }

@@ -174,4 +174,73 @@ describe("API Lambda HTTP router", () => {
     expect(body.error.code).toBe("INTERNAL_ERROR");
     expect(body.error.message).not.toContain("sensitive db stack detail");
   });
+
+  it("matches comma-separated CORS origins strictly without reflecting untrusted origins", async () => {
+    const multiOriginRouter = createApiRouter({
+      corsOrigin: "https://doctor-appointment-web-silk.vercel.app, http://localhost:3000/",
+      jwtVerifier: verifier,
+      routes: [
+        {
+          method: "GET",
+          path: "/health",
+          authRequired: false,
+          handler: async () => ({ body: { ok: true } }),
+        },
+        {
+          method: "GET",
+          path: "/boom",
+          authRequired: false,
+          handler: async () => {
+            throw new Error("internal");
+          },
+        },
+      ],
+    });
+
+    const vercelPreflight = await multiOriginRouter(
+      makeEvent({
+        httpMethod: "OPTIONS",
+        path: "/health",
+        headers: { Origin: "https://doctor-appointment-web-silk.vercel.app" },
+      })
+    );
+    expect(vercelPreflight.statusCode).toBe(204);
+    expect(vercelPreflight.headers?.["Access-Control-Allow-Origin"]).toBe(
+      "https://doctor-appointment-web-silk.vercel.app"
+    );
+    expect(vercelPreflight.headers?.["Vary"]).toBe("Origin");
+    expect(vercelPreflight.headers?.["Access-Control-Max-Age"]).toBe("600");
+
+    const localGet = await multiOriginRouter(
+      makeEvent({
+        httpMethod: "GET",
+        path: "/health",
+        headers: { origin: "http://localhost:3000" },
+      })
+    );
+    expect(localGet.statusCode).toBe(200);
+    expect(localGet.headers?.["Access-Control-Allow-Origin"]).toBe("http://localhost:3000");
+
+    const localErr = await multiOriginRouter(
+      makeEvent({
+        httpMethod: "GET",
+        path: "/boom",
+        headers: { origin: "http://localhost:3000" },
+      })
+    );
+    expect(localErr.statusCode).toBe(500);
+    expect(localErr.headers?.["Access-Control-Allow-Origin"]).toBe("http://localhost:3000");
+
+    const untrustedGet = await multiOriginRouter(
+      makeEvent({
+        httpMethod: "GET",
+        path: "/health",
+        headers: { Origin: "https://evil.example.com" },
+      })
+    );
+    expect(untrustedGet.statusCode).toBe(200);
+    expect(untrustedGet.headers?.["Access-Control-Allow-Origin"]).toBe(
+      "https://doctor-appointment-web-silk.vercel.app"
+    );
+  });
 });

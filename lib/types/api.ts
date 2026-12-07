@@ -64,6 +64,15 @@ export interface RegisterRequest {
   email: string;
 }
 
+export interface DoctorRegisterRequest {
+  name: string;
+  email: string;
+  specialty: string;
+  qualifications: string;
+  experienceYears: number;
+  consultationFeeInr: number;
+}
+
 export interface RegisterResponse {
   status: "CONFIRMATION_REQUIRED";
   email: string;
@@ -75,11 +84,18 @@ export interface ConfirmRegistrationRequest {
   code: string;
 }
 
-export interface ConfirmRegistrationResponse {
-  confirmed: true;
-  role: "PATIENT";
-  nextStep: "LOGIN_WITH_OTP";
-}
+export type ConfirmRegistrationResponse =
+  | {
+      confirmed: true;
+      role: "PATIENT";
+      nextStep: "LOGIN_WITH_OTP";
+    }
+  | {
+      confirmed: true;
+      role: "DOCTOR";
+      approvalStatus: "PENDING_APPROVAL";
+      nextStep: "ADMIN_APPROVAL_REQUIRED";
+    };
 
 export interface ResendRegistrationRequest {
   email: string;

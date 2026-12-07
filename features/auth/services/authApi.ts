@@ -11,6 +11,7 @@ import type {
   AuthoritativeUserProfile,
   ConfirmRegistrationRequest,
   ConfirmRegistrationResponse,
+  DoctorRegisterRequest,
   OtpRequestPayload,
   OtpRequestResponse,
   OtpVerifyPayload,
@@ -35,6 +36,18 @@ function normalizeEmail(email: string): string {
   return cleaned;
 }
 
+function assertValidTextLength(value: string, label: string, min: number, max: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length < min || trimmed.length > max) {
+    throw new ApiClientError({
+      status: 400,
+      code: "BAD_REQUEST",
+      message: `${label} must be between ${min} and ${max} characters`,
+    });
+  }
+  return trimmed;
+}
+
 export function createAuthApi(deps?: {
   apiClient?: WebApiClient;
   sessionManager?: AuthSessionManager;
@@ -44,20 +57,59 @@ export function createAuthApi(deps?: {
 
   return {
     async register(input: RegisterRequest): Promise<RegisterResponse> {
-      const name = input.name.trim();
-      if (name.length < 2 || name.length > 80) {
-        throw new ApiClientError({
-          status: 400,
-          code: "BAD_REQUEST",
-          message: "Name must be between 2 and 80 characters",
-        });
-      }
+      const name = assertValidTextLength(input.name, "Name", 2, 80);
       // Strictly send only { name, email }; backend forces PATIENT role server-side.
       return api.post<RegisterResponse>(
         "/auth/register",
         {
           name,
           email: normalizeEmail(input.email),
+        },
+        { authRequired: false }
+      );
+    },
+
+    async registerDoctor(input: DoctorRegisterRequest): Promise<RegisterResponse> {
+      const name = assertValidTextLength(input.name, "Name", 2, 80);
+      const specialty = assertValidTextLength(input.specialty, "Specialty", 2, 60);
+      const qualifications = assertValidTextLength(
+        input.qualifications,
+        "Qualifications",
+        2,
+        120
+      );
+      if (
+        !Number.isInteger(input.experienceYears) ||
+        input.experienceYears < 0 ||
+        input.experienceYears > 70
+      ) {
+        throw new ApiClientError({
+          status: 400,
+          code: "BAD_REQUEST",
+          message: "Experience must be a whole number between 0 and 70 years",
+        });
+      }
+      if (
+        !Number.isInteger(input.consultationFeeInr) ||
+        input.consultationFeeInr < 50 ||
+        input.consultationFeeInr > 50000
+      ) {
+        throw new ApiClientError({
+          status: 400,
+          code: "BAD_REQUEST",
+          message: "Consultation fee must be a whole number between 50 and 50000 INR",
+        });
+      }
+      // Doctor self-registration enters PENDING_APPROVAL server-side until Admin approves.
+      return api.post<RegisterResponse>(
+        "/auth/doctor/register",
+        {
+          name,
+          email: normalizeEmail(input.email),
+          specialty,
+          qualifications,
+          experienceYears: input.experienceYears,
+          consultationFeeInr: input.consultationFeeInr,
         },
         { authRequired: false }
       );

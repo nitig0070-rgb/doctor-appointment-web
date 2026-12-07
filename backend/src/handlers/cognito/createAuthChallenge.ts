@@ -1,4 +1,5 @@
 import type { CreateAuthChallengeTriggerEvent } from "aws-lambda";
+import type { SecretsLoader } from "../../config/secrets.js";
 import {
   AwsSesEmailProvider,
   buildOtpLoginEmail,
@@ -6,18 +7,24 @@ import {
 } from "../../providers/emailProvider.js";
 import {
   OTP_TTL_SECONDS,
-  assertStrongSecret,
   computeOtpHmac,
   generateChallengeNonce,
   generateOtpCode,
   maskEmail,
 } from "../../security/otpCrypto.js";
+import { createOtpSecretResolver } from "./otpSecretResolver.js";
 
 export function createAuthChallengeHandler(deps?: {
   emailProvider?: EmailProvider;
   hmacSecret?: string;
+  secretsLoader?: SecretsLoader;
   nowSeconds?: () => number;
 }) {
+  const resolveSecret = createOtpSecretResolver({
+    hmacSecret: deps?.hmacSecret,
+    secretsLoader: deps?.secretsLoader,
+  });
+
   return async function handleCreateAuthChallenge(
     event: CreateAuthChallengeTriggerEvent
   ): Promise<CreateAuthChallengeTriggerEvent> {
@@ -30,10 +37,7 @@ export function createAuthChallengeHandler(deps?: {
       throw new Error("Missing user email attribute for OTP challenge");
     }
 
-    const secret = assertStrongSecret(
-      deps?.hmacSecret ?? process.env.OTP_HMAC_SECRET ?? "",
-      "OTP_HMAC_SECRET"
-    );
+    const secret = await resolveSecret();
     const nowEpoch = deps?.nowSeconds ? deps.nowSeconds() : Math.floor(Date.now() / 1000);
     const expiresAt = nowEpoch + OTP_TTL_SECONDS;
     const otp = generateOtpCode();

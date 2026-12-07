@@ -4,7 +4,8 @@ import type {
   PreSignUpTriggerEvent,
   VerifyAuthChallengeResponseTriggerEvent,
 } from "aws-lambda";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSecretsLoader } from "../../../backend/src/config/secrets.js";
 import { createAuthChallengeHandler } from "../../../backend/src/handlers/cognito/createAuthChallenge.js";
 import { handler as defineAuthChallengeHandler } from "../../../backend/src/handlers/cognito/defineAuthChallenge.js";
 import { handler as preSignUpHandler } from "../../../backend/src/handlers/cognito/preSignUp.js";
@@ -128,5 +129,123 @@ describe("Cognito Custom Auth & PreSignUp triggers", () => {
       response: { answerCorrect: false },
     } as unknown as VerifyAuthChallengeResponseTriggerEvent);
     expect(expiredVerify.response.answerCorrect).toBe(false);
+  });
+
+  afterEach(() => {
+    delete process.env.OTP_HMAC_SECRET;
+    delete process.env.APP_SECRETS_ARN;
+  });
+
+  it("loads otpHmacSecret from SecretsLoader (APP_SECRETS_ARN pattern) and fails closed if missing or too short", async () => {
+    const emailProvider = new InMemoryEmailProvider();
+    let clock = 1_800_000_000;
+    const sendMock = vi.fn(async () => ({
+      SecretString: JSON.stringify({
+        razorpayKeySecret: "rzp_test_secret_alpha_0123456789",
+        razorpayWebhookSecret: "whsec_current_secret_0123456789",
+        otpHmacSecret: TEST_HMAC_SECRET,
+      }),
+    }));
+    const secretsLoader = createSecretsLoader({
+      config: {
+        NODE_ENV: "production",
+        AWS_REGION: "ap-south-1",
+        APP_SECRETS_ARN:
+          "arn:aws:secretsmanager:ap-south-1:123456789012:secret:app-secrets-AbCdEf",
+        RAZORPAY_KEY_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT: "",
+        OTP_HMAC_SECRET: "",
+        SESSION_ENCRYPTION_KEY: "",
+      },
+      client: { send: sendMock as never },
+      nowSeconds: () => clock,
+    });
+
+    const createHandler = createAuthChallengeHandler({
+      emailProvider,
+      secretsLoader,
+      nowSeconds: () => clock,
+    });
+    const verifyHandler = createVerifyAuthChallengeHandler({
+      secretsLoader,
+      nowSeconds: () => clock,
+    });
+
+    const created = await createHandler({
+      request: {
+        challengeName: "CUSTOM_CHALLENGE",
+        userAttributes: { email: "patient@example.com" },
+        session: [],
+      },
+      response: {},
+    } as unknown as CreateAuthChallengeTriggerEvent);
+
+    const otp = emailProvider.extractLatestOtp("patient@example.com")!;
+    const verified = await verifyHandler({
+      request: {
+        userAttributes: { email: "patient@example.com" },
+        privateChallengeParameters: created.response.privateChallengeParameters,
+        challengeAnswer: otp,
+      },
+      response: { answerCorrect: false },
+    } as unknown as VerifyAuthChallengeResponseTriggerEvent);
+
+    expect(verified.response.answerCorrect).toBe(true);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+
+    // Missing otpHmacSecret inside secret payload must fail closed
+    const missingOtpLoader = createSecretsLoader({
+      config: {
+        NODE_ENV: "production",
+        AWS_REGION: "ap-south-1",
+        APP_SECRETS_ARN:
+          "arn:aws:secretsmanager:ap-south-1:123456789012:secret:app-secrets-Missing",
+        RAZORPAY_KEY_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT: "",
+        OTP_HMAC_SECRET: "",
+        SESSION_ENCRYPTION_KEY: "",
+      },
+      client: {
+        send: vi.fn(async () => ({
+          SecretString: JSON.stringify({
+            razorpayKeySecret: "rzp_test_secret_alpha_0123456789",
+            razorpayWebhookSecret: "whsec_current_secret_0123456789",
+          }),
+        })) as never,
+      },
+    });
+    const failingCreate = createAuthChallengeHandler({
+      emailProvider,
+      secretsLoader: missingOtpLoader,
+    });
+    await expect(
+      failingCreate({
+        request: {
+          challengeName: "CUSTOM_CHALLENGE",
+          userAttributes: { email: "patient@example.com" },
+          session: [],
+        },
+        response: {},
+      } as unknown as CreateAuthChallengeTriggerEvent)
+    ).rejects.toMatchObject({ statusCode: 500 });
+
+    // Unconfigured env/loader must fail closed
+    delete process.env.OTP_HMAC_SECRET;
+    delete process.env.APP_SECRETS_ARN;
+    const unconfiguredVerify = createVerifyAuthChallengeHandler();
+    await expect(
+      unconfiguredVerify({
+        request: {
+          userAttributes: { email: "patient@example.com" },
+          privateChallengeParameters: {},
+          challengeAnswer: "123456",
+        },
+        response: { answerCorrect: false },
+      } as unknown as VerifyAuthChallengeResponseTriggerEvent)
+    ).rejects.toMatchObject({ statusCode: 500 });
   });
 });

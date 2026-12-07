@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getDefaultSessionManager } from "../../lib/auth/session";
+import { DoctorRegisterOtpForm } from "../../features/auth/components/DoctorRegisterOtpForm";
 import { LoginOtpForm } from "../../features/auth/components/LoginOtpForm";
 import { RegisterOtpForm } from "../../features/auth/components/RegisterOtpForm";
 import { AuthProvider } from "../../features/auth/hooks/useAuth";
@@ -371,5 +372,135 @@ describe("Stage W4 RTL — Auth Flows & Authoritative RoleGuard UI", () => {
     expect(
       screen.getByRole("link", { name: /continue to sign in/i })
     ).toHaveAttribute("href", "/login?email=newpat%40example.com");
+  });
+
+  it("renders Doctor Signup and Doctor Sign In flows cleanly", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/auth/doctor/register")) {
+        return jsonResponse(
+          {
+            status: "CONFIRMATION_REQUIRED",
+            email: "dr***@clinic.com",
+            message: "If eligible, a verification code has been sent to your email.",
+          },
+          201
+        );
+      }
+      if (url.endsWith("/auth/register/confirm")) {
+        return jsonResponse({
+          confirmed: true,
+          role: "DOCTOR",
+          approvalStatus: "PENDING_APPROVAL",
+          nextStep: "ADMIN_APPROVAL_REQUIRED",
+        });
+      }
+      if (url.endsWith("/auth/otp/request")) {
+        return jsonResponse({
+          challengeId: "doc-chal-1",
+          expiresInSeconds: 300,
+          cooldownSeconds: 60,
+          message: "If a confirmed account exists for this email, a login OTP has been sent.",
+        });
+      }
+      if (url.endsWith("/auth/otp/verify")) {
+        return jsonResponse({
+          accessToken: "doc-acc",
+          idToken: "doc-id",
+          refreshToken: "doc-ref",
+          expiresIn: 3600,
+          user: {
+            userId: "u-doc",
+            email: "dr.asha@clinic.com",
+            name: "Dr. Asha",
+            role: "DOCTOR",
+            doctorId: "doc-1",
+          },
+        });
+      }
+      if (url.endsWith("/me")) {
+        return jsonResponse({
+          userId: "u-doc",
+          email: "dr.asha@clinic.com",
+          name: "Dr. Asha",
+          role: "DOCTOR",
+          emailVerified: true,
+          approvalStatus: "APPROVED",
+          doctorId: "doc-1",
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { unmount } = render(
+      <AuthProvider>
+        <DoctorRegisterOtpForm />
+      </AuthProvider>
+    );
+
+    expect(screen.getByText("Doctor Registration")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/full name/i), {
+      target: { value: "Dr. Asha Mehta" },
+    });
+    fireEvent.change(screen.getByLabelText(/email address/i), {
+      target: { value: "dr.asha@clinic.com" },
+    });
+    fireEvent.change(screen.getByLabelText(/specialty/i), {
+      target: { value: "Cardiology" },
+    });
+    fireEvent.change(screen.getByLabelText(/qualifications/i), {
+      target: { value: "MBBS, MD" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /register & send verification code/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText(/6-digit email verification code/i)
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(
+      screen.getByLabelText(/6-digit email verification code/i),
+      { target: { value: "123456" } }
+    );
+    fireEvent.click(screen.getByRole("button", { name: /confirm email/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/PENDING_APPROVAL/i)).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("link", { name: /continue to doctor sign in/i })
+    ).toHaveAttribute("href", "/doctor/login?email=dr.asha%40clinic.com");
+    unmount();
+
+    render(
+      <AuthProvider>
+        <LoginOtpForm portal="doctor" />
+      </AuthProvider>
+    );
+
+    expect(screen.getByText("Doctor Sign In")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /register as a doctor/i })
+    ).toHaveAttribute("href", "/doctor/register");
+
+    fireEvent.change(screen.getByLabelText(/email address/i), {
+      target: { value: "dr.asha@clinic.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /send login otp/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/6-digit verification otp/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/6-digit verification otp/i), {
+      target: { value: "654321" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /verify & sign in/i }));
+
+    await waitFor(() => {
+      expect(navMocks.replace).toHaveBeenCalledWith("/doctor/dashboard");
+    });
   });
 });

@@ -10,7 +10,7 @@ import {
   buildNotificationOutboxPutOp,
   type NotificationOutboxEventInput,
 } from "./notificationRepository.js";
-import type { AccountApprovalStatus } from "./userRepository.js";
+import type { AccountApprovalStatus, UserAccountStatus } from "./userRepository.js";
 
 export type SlotStatus = "AVAILABLE" | "BOOKED" | "BLOCKED";
 
@@ -82,6 +82,8 @@ export class DoctorRepository {
     experienceYears: number;
     consultationFeeInr: number;
     nowIso: string;
+    status?: UserAccountStatus;
+    emailVerified?: boolean;
   }): Promise<DoctorProfileRecord> {
     const emailLower = input.email.trim().toLowerCase();
     const nameLower = input.name.trim().toLowerCase();
@@ -124,8 +126,8 @@ export class DoctorRepository {
       name: input.name.trim(),
       email: emailLower,
       role: "DOCTOR",
-      status: "CONFIRMED",
-      emailVerified: true,
+      status: input.status ?? "CONFIRMED",
+      emailVerified: input.emailVerified ?? true,
       approvalStatus: "PENDING_APPROVAL",
       doctorId: input.doctorId,
       createdAt: input.nowIso,

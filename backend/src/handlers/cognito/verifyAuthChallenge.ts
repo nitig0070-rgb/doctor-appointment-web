@@ -1,20 +1,22 @@
 import type { VerifyAuthChallengeResponseTriggerEvent } from "aws-lambda";
-import {
-  assertStrongSecret,
-  verifyOtpHmacConstantTime,
-} from "../../security/otpCrypto.js";
+import type { SecretsLoader } from "../../config/secrets.js";
+import { verifyOtpHmacConstantTime } from "../../security/otpCrypto.js";
+import { createOtpSecretResolver } from "./otpSecretResolver.js";
 
 export function createVerifyAuthChallengeHandler(deps?: {
   hmacSecret?: string;
+  secretsLoader?: SecretsLoader;
   nowSeconds?: () => number;
 }) {
+  const resolveSecret = createOtpSecretResolver({
+    hmacSecret: deps?.hmacSecret,
+    secretsLoader: deps?.secretsLoader,
+  });
+
   return async function handleVerifyAuthChallenge(
     event: VerifyAuthChallengeResponseTriggerEvent
   ): Promise<VerifyAuthChallengeResponseTriggerEvent> {
-    const secret = assertStrongSecret(
-      deps?.hmacSecret ?? process.env.OTP_HMAC_SECRET ?? "",
-      "OTP_HMAC_SECRET"
-    );
+    const secret = await resolveSecret();
 
     const priv = event.request.privateChallengeParameters ?? {};
     const expectedDigestHex = priv.otpHash ?? "";

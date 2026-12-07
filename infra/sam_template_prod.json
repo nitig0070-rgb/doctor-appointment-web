@@ -10,11 +10,17 @@
     },
     "AllowedCorsOrigin": {
       "Type": "String",
-      "Default": "https://doctor-appointment.example.com"
+      "Default": "https://doctor-appointment.example.com",
+      "Description": "Allowed web CORS origin(s); specify a single origin or comma-separated origins without trailing slashes"
     },
     "SesFromEmail": {
       "Type": "String",
       "Default": "noreply@example.com"
+    },
+    "SesIdentityArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional verified Amazon SES identity ARN for SesFromEmail so Cognito registration emails use SES instead of the 50/day COGNITO_DEFAULT quota"
     },
     "RazorpayKeyId": {
       "Type": "String",
@@ -23,6 +29,34 @@
     "AppSecretsArn": {
       "Type": "String",
       "Description": "ARN of KMS-encrypted AWS Secrets Manager secret holding razorpayKeySecret, razorpayWebhookSecret, optional razorpayWebhookSecretPrevious/ExpiresAt, otpHmacSecret, and sessionEncryptionKey"
+    },
+    "AppSecretsKmsKeyArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional KMS key ARN encrypting AppSecretsArn when provisioned with a customer-managed key prior to stack deployment"
+    },
+    "RecoveryReservedConcurrency": {
+      "Type": "Number",
+      "Default": 0,
+      "MinValue": 0,
+      "Description": "Set to 1 on AWS accounts with Lambda ConcurrentExecutions > 10; keep 0 on 10-concurrency sandbox accounts where AWS forbids reducing UnreservedConcurrentExecutions below 10"
+    }
+  },
+  "Conditions": {
+    "HasAppSecretsKmsKeyArn": {
+      "Fn::Not": [
+        { "Fn::Equals": [{ "Ref": "AppSecretsKmsKeyArn" }, ""] }
+      ]
+    },
+    "HasSesIdentityArn": {
+      "Fn::Not": [
+        { "Fn::Equals": [{ "Ref": "SesIdentityArn" }, ""] }
+      ]
+    },
+    "UseReservedConcurrency": {
+      "Fn::Not": [
+        { "Fn::Equals": [{ "Ref": "RecoveryReservedConcurrency" }, 0] }
+      ]
     }
   },
   "Globals": {
@@ -130,7 +164,7 @@
         "CorsConfiguration": {
           "CorsRules": [
             {
-              "AllowedOrigins": [{ "Ref": "AllowedCorsOrigin" }],
+              "AllowedOrigins": { "Fn::Split": [",", { "Ref": "AllowedCorsOrigin" }] },
               "AllowedMethods": ["PUT", "GET", "HEAD"],
               "AllowedHeaders": [
                 "Content-Type",
@@ -177,6 +211,19 @@
         "UserPoolName": { "Fn::Sub": "DoctorAppointmentUsers-${StageName}" },
         "UsernameAttributes": ["email"],
         "AutoVerifiedAttributes": ["email"],
+        "EmailConfiguration": {
+          "Fn::If": [
+            "HasSesIdentityArn",
+            {
+              "EmailSendingAccount": "DEVELOPER",
+              "From": { "Ref": "SesFromEmail" },
+              "SourceArn": { "Ref": "SesIdentityArn" }
+            },
+            {
+              "EmailSendingAccount": "COGNITO_DEFAULT"
+            }
+          ]
+        },
         "Policies": {
           "PasswordPolicy": {
             "MinimumLength": 12,
@@ -257,10 +304,43 @@
       "Type": "AWS::Serverless::Api",
       "Properties": {
         "StageName": { "Ref": "StageName" },
-        "Cors": {
-          "AllowMethods": "'GET,POST,PATCH,DELETE,OPTIONS'",
-          "AllowHeaders": "'Content-Type,Authorization,Idempotency-Key'",
-          "AllowOrigin": { "Fn::Sub": "'${AllowedCorsOrigin}'" }
+        "GatewayResponses": {
+          "DEFAULT_4XX": {
+            "ResponseParameters": {
+              "Headers": {
+                "Access-Control-Allow-Origin": {
+                  "Fn::Sub": [
+                    "'${PrimaryOrigin}'",
+                    {
+                      "PrimaryOrigin": {
+                        "Fn::Select": [0, { "Fn::Split": [",", { "Ref": "AllowedCorsOrigin" }] }]
+                      }
+                    }
+                  ]
+                },
+                "Access-Control-Allow-Headers": "'Content-Type,Authorization,Idempotency-Key'",
+                "Access-Control-Allow-Methods": "'GET,POST,PATCH,DELETE,OPTIONS'"
+              }
+            }
+          },
+          "DEFAULT_5XX": {
+            "ResponseParameters": {
+              "Headers": {
+                "Access-Control-Allow-Origin": {
+                  "Fn::Sub": [
+                    "'${PrimaryOrigin}'",
+                    {
+                      "PrimaryOrigin": {
+                        "Fn::Select": [0, { "Fn::Split": [",", { "Ref": "AllowedCorsOrigin" }] }]
+                      }
+                    }
+                  ]
+                },
+                "Access-Control-Allow-Headers": "'Content-Type,Authorization,Idempotency-Key'",
+                "Access-Control-Allow-Methods": "'GET,POST,PATCH,DELETE,OPTIONS'"
+              }
+            }
+          }
         },
         "MethodSettings": [
           {
@@ -362,7 +442,7 @@
     "CognitoPreSignUpFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/cognito/preSignUp.handler"
       }
     },
@@ -378,7 +458,7 @@
     "CognitoDefineAuthChallengeFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/cognito/defineAuthChallenge.handler"
       }
     },
@@ -394,7 +474,7 @@
     "CognitoCreateAuthChallengeFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/cognito/createAuthChallenge.handler",
         "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
@@ -405,12 +485,17 @@
         },
         "Policies": [
           {
-            "SESCrudPolicy": {
-              "IdentityName": { "Ref": "SesFromEmail" }
-            }
-          },
-          {
             "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["ses:SendEmail", "ses:SendRawEmail"],
+                "Resource": "*",
+                "Condition": {
+                  "StringEquals": {
+                    "ses:FromAddress": { "Ref": "SesFromEmail" }
+                  }
+                }
+              },
               {
                 "Effect": "Allow",
                 "Action": ["secretsmanager:GetSecretValue"],
@@ -419,7 +504,16 @@
               {
                 "Effect": "Allow",
                 "Action": ["kms:Decrypt"],
-                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                "Resource": {
+                  "Fn::If": [
+                    "HasAppSecretsKmsKeyArn",
+                    [
+                      { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
+                      { "Ref": "AppSecretsKmsKeyArn" }
+                    ],
+                    { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                  ]
+                }
               }
             ]
           }
@@ -438,7 +532,7 @@
     "CognitoVerifyAuthChallengeFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/cognito/verifyAuthChallenge.handler",
         "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
@@ -457,7 +551,16 @@
               {
                 "Effect": "Allow",
                 "Action": ["kms:Decrypt"],
-                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                "Resource": {
+                  "Fn::If": [
+                    "HasAppSecretsKmsKeyArn",
+                    [
+                      { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
+                      { "Ref": "AppSecretsKmsKeyArn" }
+                    ],
+                    { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                  ]
+                }
               }
             ]
           }
@@ -476,7 +579,7 @@
     "RestApiRouterFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/restRouter.handler",
         "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
@@ -511,7 +614,16 @@
               {
                 "Effect": "Allow",
                 "Action": ["kms:Decrypt"],
-                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                "Resource": {
+                  "Fn::If": [
+                    "HasAppSecretsKmsKeyArn",
+                    [
+                      { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
+                      { "Ref": "AppSecretsKmsKeyArn" }
+                    ],
+                    { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                  ]
+                }
               },
               {
                 "Effect": "Allow",
@@ -526,7 +638,12 @@
               {
                 "Effect": "Allow",
                 "Action": ["ses:SendEmail", "ses:SendRawEmail"],
-                "Resource": "*"
+                "Resource": "*",
+                "Condition": {
+                  "StringEquals": {
+                    "ses:FromAddress": { "Ref": "SesFromEmail" }
+                  }
+                }
               },
               {
                 "Effect": "Allow",
@@ -544,6 +661,7 @@
                 "Effect": "Allow",
                 "Action": [
                   "cognito-idp:AdminCreateUser",
+                  "cognito-idp:AdminSetUserPassword",
                   "cognito-idp:AdminAddUserToGroup",
                   "cognito-idp:AdminRemoveUserFromGroup",
                   "cognito-idp:AdminGetUser"
@@ -568,7 +686,7 @@
     "WebSocketHandlerFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/websocket.handler",
         "Environment": {
           "Variables": {
@@ -609,7 +727,7 @@
     "ReportCleanupFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/reportCleanup.handler",
         "Environment": {
           "Variables": {
@@ -666,10 +784,16 @@
     "PaymentRecoveryFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/paymentRecovery.handler",
         "Timeout": 30,
-        "ReservedConcurrentExecutions": 1,
+        "ReservedConcurrentExecutions": {
+          "Fn::If": [
+            "UseReservedConcurrency",
+            { "Ref": "RecoveryReservedConcurrency" },
+            { "Ref": "AWS::NoValue" }
+          ]
+        },
         "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
           "Variables": {
@@ -700,7 +824,16 @@
               {
                 "Effect": "Allow",
                 "Action": ["kms:Decrypt"],
-                "Resource": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                "Resource": {
+                  "Fn::If": [
+                    "HasAppSecretsKmsKeyArn",
+                    [
+                      { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
+                      { "Ref": "AppSecretsKmsKeyArn" }
+                    ],
+                    { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                  ]
+                }
               },
               {
                 "Effect": "Allow",
@@ -727,10 +860,16 @@
     "NotificationRecoveryFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "../backend/dist/",
+        "CodeUri": "../backend/dist-lambda/",
         "Handler": "handlers/notificationRecovery.handler",
         "Timeout": 30,
-        "ReservedConcurrentExecutions": 1,
+        "ReservedConcurrentExecutions": {
+          "Fn::If": [
+            "UseReservedConcurrency",
+            { "Ref": "RecoveryReservedConcurrency" },
+            { "Ref": "AWS::NoValue" }
+          ]
+        },
         "Environment": {
           "Variables": {
             "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
@@ -912,6 +1051,9 @@
     },
     "MedicalReportsBucketName": {
       "Value": { "Ref": "MedicalReportsBucket" }
+    },
+    "ApplicationKmsKeyArn": {
+      "Value": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
     }
   }
 }
