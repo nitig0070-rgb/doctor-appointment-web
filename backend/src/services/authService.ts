@@ -257,6 +257,22 @@ export class AuthService {
       await this.runCognitoDelivery(() =>
         this.deps.cognito.resendConfirmationCode({ email: input.email })
       );
+      console.info(
+        JSON.stringify({
+          event: "AUTH_SIGNUP_CODE_RESENT",
+          flow: "patient_register",
+          emailHint: maskEmail(input.email),
+        })
+      );
+    } else {
+      console.info(
+        JSON.stringify({
+          event: "AUTH_SIGNUP_SKIPPED",
+          flow: "patient_register",
+          emailHint: maskEmail(input.email),
+          reason: existing.status === "CONFIRMED" ? "ALREADY_CONFIRMED" : `ROLE_${existing.role}`,
+        })
+      );
     }
 
     // Uniform response avoids account enumeration during registration
@@ -341,6 +357,22 @@ export class AuthService {
     } else if (existing.status === "UNCONFIRMED" && existing.role === "DOCTOR") {
       await this.runCognitoDelivery(() =>
         this.deps.cognito.resendConfirmationCode({ email: input.email })
+      );
+      console.info(
+        JSON.stringify({
+          event: "AUTH_SIGNUP_CODE_RESENT",
+          flow: "doctor_register",
+          emailHint: maskEmail(input.email),
+        })
+      );
+    } else {
+      console.info(
+        JSON.stringify({
+          event: "AUTH_SIGNUP_SKIPPED",
+          flow: "doctor_register",
+          emailHint: maskEmail(input.email),
+          reason: existing.status === "CONFIRMED" ? "ALREADY_CONFIRMED" : `ROLE_${existing.role}`,
+        })
       );
     }
 
@@ -465,6 +497,21 @@ export class AuthService {
       await this.runCognitoDelivery(() =>
         this.deps.cognito.resendConfirmationCode({ email: input.email })
       );
+      console.info(
+        JSON.stringify({
+          event: "AUTH_SIGNUP_CODE_RESENT",
+          flow: "register_resend",
+          emailHint: maskEmail(input.email),
+        })
+      );
+    } else {
+      console.info(
+        JSON.stringify({
+          event: "AUTH_SIGNUP_RESEND_SKIPPED",
+          emailHint: maskEmail(input.email),
+          reason: existing ? "ALREADY_CONFIRMED" : "NOT_FOUND",
+        })
+      );
     }
 
     return {
@@ -539,6 +586,20 @@ export class AuthService {
       } else {
         // Constant-cost cryptographic work on ineligible path to reduce timing side-channel
         encryptSessionToken(`decoy:${challengeId}`, this.sessionEncryptionKey);
+        const skipReason = !profile
+          ? "NOT_FOUND"
+          : profile.status !== "CONFIRMED" || !profile.emailVerified
+            ? "UNCONFIRMED"
+            : profile.role === "DOCTOR" && profile.approvalStatus !== "APPROVED"
+              ? `DOCTOR_${profile.approvalStatus}`
+              : profile.approvalStatus;
+        console.info(
+          JSON.stringify({
+            event: "AUTH_LOGIN_OTP_SKIPPED",
+            emailHint: maskEmail(input.email),
+            reason: skipReason,
+          })
+        );
       }
 
       // Uniform response protects against email/account enumeration

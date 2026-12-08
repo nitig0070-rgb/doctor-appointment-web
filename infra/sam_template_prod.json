@@ -269,6 +269,7 @@
         "GenerateSecret": false,
         "ExplicitAuthFlows": [
           "ALLOW_CUSTOM_AUTH",
+          "ALLOW_ADMIN_USER_PASSWORD_AUTH",
           "ALLOW_REFRESH_TOKEN_AUTH"
         ],
         "AccessTokenValidity": 1,
@@ -669,6 +670,7 @@
                 "Action": [
                   "cognito-idp:AdminCreateUser",
                   "cognito-idp:AdminSetUserPassword",
+                  "cognito-idp:AdminInitiateAuth",
                   "cognito-idp:AdminAddUserToGroup",
                   "cognito-idp:AdminRemoveUserFromGroup",
                   "cognito-idp:AdminGetUser",

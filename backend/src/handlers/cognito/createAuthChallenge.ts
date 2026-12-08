@@ -151,9 +151,24 @@ export function createAuthChallengeHandler(deps?: {
         to: email,
         ...template,
       });
+      console.info(
+        JSON.stringify({
+          event: "AUTH_LOGIN_OTP_DISPATCHED",
+          provider: activeMode ?? "custom",
+          emailHint: maskEmail(email),
+        })
+      );
     } catch (err) {
       const error = err as { name?: string; message?: string };
       const message = error.message ?? "";
+      console.error(
+        JSON.stringify({
+          event: "AUTH_LOGIN_OTP_FAILED",
+          provider: activeMode ?? "custom",
+          emailHint: maskEmail(email),
+          errorName: error.name ?? "Error",
+        })
+      );
       if (
         error.name === "MailFromDomainNotVerifiedException" ||
         (/sender|identity|email address/i.test(message) && /not verified|unverified/i.test(message))

@@ -2,6 +2,7 @@ import {
   AdminAddUserToGroupCommand,
   AdminCreateUserCommand,
   AdminGetUserCommand,
+  AdminInitiateAuthCommand,
   AdminRemoveUserFromGroupCommand,
   AdminSetUserPasswordCommand,
   AdminUserGlobalSignOutCommand,
@@ -37,6 +38,7 @@ export interface CognitoAuthProvider {
     email: string;
     name: string;
   }): Promise<{ userSub: string; created: boolean }>;
+  issueConfirmedUserTokens?(params: { email: string }): Promise<AuthTokenResult>;
   initiateCustomAuth(params: { email: string }): Promise<{ session: string }>;
   respondToCustomAuthChallenge(params: {
     email: string;
@@ -203,6 +205,46 @@ export class AwsCognitoAuthProvider implements CognitoAuthProvider {
       }
       throw err;
     }
+  }
+
+  async issueConfirmedUserTokens(params: { email: string }): Promise<AuthTokenResult> {
+    const ephemeralPassword = generateInternalCognitoPassword();
+    await this.client.send(
+      new AdminSetUserPasswordCommand({
+        UserPoolId: this.userPoolId,
+        Username: params.email,
+        Password: ephemeralPassword,
+        Permanent: true,
+      })
+    );
+    const res = await this.client.send(
+      new AdminInitiateAuthCommand({
+        UserPoolId: this.userPoolId,
+        ClientId: this.clientId,
+        AuthFlow: "ADMIN_USER_PASSWORD_AUTH",
+        AuthParameters: {
+          USERNAME: params.email,
+          PASSWORD: ephemeralPassword,
+        },
+      })
+    );
+    if (
+      !res.AuthenticationResult?.AccessToken ||
+      !res.AuthenticationResult?.IdToken ||
+      !res.AuthenticationResult?.RefreshToken
+    ) {
+      throw new AppError(
+        500,
+        "INTERNAL_ERROR",
+        "Cognito AdminInitiateAuth did not return authentication tokens"
+      );
+    }
+    return {
+      accessToken: res.AuthenticationResult.AccessToken,
+      idToken: res.AuthenticationResult.IdToken,
+      refreshToken: res.AuthenticationResult.RefreshToken,
+      expiresIn: res.AuthenticationResult.ExpiresIn ?? 3600,
+    };
   }
 
   async initiateCustomAuth(params: { email: string }): Promise<{ session: string }> {
