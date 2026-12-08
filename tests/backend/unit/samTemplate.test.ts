@@ -322,6 +322,20 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
       Ref: "SesFromEmail",
     });
 
+    const createChallengeEnv = (
+      template.Resources.CognitoCreateAuthChallengeFunction?.Properties as {
+        Environment: { Variables: Record<string, unknown> };
+      }
+    ).Environment.Variables;
+    expect(createChallengeEnv.EMAIL_DELIVERY_PROVIDER).toEqual({
+      Ref: "EmailDeliveryProvider",
+    });
+    expect(createChallengeEnv).not.toHaveProperty("BREVO_API_KEY");
+    expect(fullTemplate.Parameters.EmailDeliveryProvider).toMatchObject({
+      Type: "String",
+      Default: "brevo",
+    });
+
     const restFnProps = template.Resources.RestApiRouterFunction?.Properties as {
       Policies: Array<{
         Statement?: Array<{

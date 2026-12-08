@@ -16,6 +16,9 @@ export interface AppSecrets {
   razorpayWebhookSecretPreviousExpiresAt?: string;
   otpHmacSecret?: string;
   sessionEncryptionKey?: string;
+  brevoApiKey?: string;
+  brevoSenderEmail?: string;
+  brevoSenderName?: string;
 }
 
 const secretsPayloadSchema = z
@@ -32,6 +35,15 @@ const secretsPayloadSchema = z
       .optional(),
     otpHmacSecret: z.string().trim().min(MIN_SECRET_LENGTH).optional(),
     sessionEncryptionKey: z.string().trim().min(MIN_SECRET_LENGTH).optional(),
+    brevoApiKey: z.string().trim().min(MIN_SECRET_LENGTH).optional(),
+    brevoSenderEmail: z
+      .string()
+      .trim()
+      .email("brevoSenderEmail must be a valid email address")
+      .max(254)
+      .transform((v) => v.toLowerCase())
+      .optional(),
+    brevoSenderName: z.string().trim().min(1).max(80).optional(),
   })
   .superRefine((val, ctx) => {
     if (val.razorpayWebhookSecretPrevious && !val.razorpayWebhookSecretPreviousExpiresAt) {
@@ -61,7 +73,13 @@ export function createSecretsLoader(options: {
     | "RAZORPAY_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT"
     | "OTP_HMAC_SECRET"
     | "SESSION_ENCRYPTION_KEY"
-  >;
+  > &
+    Partial<
+      Pick<
+        BackendConfig,
+        "BREVO_API_KEY" | "BREVO_SENDER_EMAIL" | "BREVO_SENDER_NAME"
+      >
+    >;
   client?: Pick<SecretsManagerClient, "send">;
   cacheTtlSeconds?: number;
   nowSeconds?: () => number;
@@ -112,6 +130,15 @@ export function createSecretsLoader(options: {
           : {}),
         ...(options.config.SESSION_ENCRYPTION_KEY
           ? { sessionEncryptionKey: options.config.SESSION_ENCRYPTION_KEY }
+          : {}),
+        ...(options.config.BREVO_API_KEY
+          ? { brevoApiKey: options.config.BREVO_API_KEY }
+          : {}),
+        ...(options.config.BREVO_SENDER_EMAIL
+          ? { brevoSenderEmail: options.config.BREVO_SENDER_EMAIL }
+          : {}),
+        ...(options.config.BREVO_SENDER_NAME
+          ? { brevoSenderName: options.config.BREVO_SENDER_NAME }
           : {}),
       };
 

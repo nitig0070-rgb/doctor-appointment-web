@@ -786,4 +786,65 @@ describe("Stage W4 RTL — Auth Flows & Authoritative RoleGuard UI", () => {
     });
     expect(screen.queryByText("Patient Portal Body")).not.toBeInTheDocument();
   });
+
+  it("lets unconfirmed users jump directly to confirmation/resend and shows OTP help guidance", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/auth/register/resend")) {
+        return jsonResponse({
+          cooldownSeconds: 60,
+          message: "If your registration is awaiting verification, a new code has been sent.",
+        });
+      }
+      if (url.endsWith("/auth/otp/request")) {
+        return jsonResponse({
+          challengeId: "33333333-3333-4333-8333-333333333333",
+          expiresInSeconds: 300,
+          cooldownSeconds: 60,
+          message: "If a confirmed account exists for this email, a login OTP has been sent.",
+        });
+      }
+      return jsonResponse({}, 401);
+    });
+
+    const { unmount } = render(
+      <AuthProvider>
+        <RegisterOtpForm />
+      </AuthProvider>
+    );
+
+    fireEvent.change(screen.getByLabelText(/email address/i), {
+      target: { value: "unconfirmed.pat@example.com" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /already registered\? enter verification code/i })
+    );
+
+    expect(screen.getByLabelText(/6-digit email verification code/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /resend verification code/i }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringMatching(/\/auth\/register\/resend$/),
+        expect.anything()
+      );
+    });
+    unmount();
+
+    render(
+      <AuthProvider>
+        <LoginOtpForm />
+      </AuthProvider>
+    );
+    fireEvent.change(screen.getByLabelText(/email address/i), {
+      target: { value: "unconfirmed.pat@example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /send login otp/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/didn't receive the otp\?/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole("link", { name: /confirm registration first/i })).toHaveAttribute(
+      "href",
+      "/register"
+    );
+  });
 });

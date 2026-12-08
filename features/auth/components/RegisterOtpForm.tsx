@@ -90,6 +90,23 @@ export function RegisterOtpForm() {
           >
             {submitting ? "Creating account..." : "Send Verification Code"}
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!email.trim()) {
+                setErrorMessage("Enter your registered email address above to confirm it.");
+                return;
+              }
+              setErrorMessage(null);
+              setStep("confirm");
+              setInfoMessage(
+                "Enter your 6-digit verification code from Inbox or Spam/Junk, or click Resend."
+              );
+            }}
+            className="w-full text-center text-xs font-semibold text-sky-700 hover:underline"
+          >
+            Already registered? Enter verification code
+          </button>
         </form>
       ) : null}
 

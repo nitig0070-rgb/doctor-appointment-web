@@ -892,4 +892,123 @@ describe("Auth Flow Integration (SignUp/ConfirmSignUp + CUSTOM_AUTH OTP)", () =>
       "DOCTOR_PENDING_APPROVAL"
     );
   });
+
+  it("isolates login-otp cooldown from register-resend and maps Cognito/SES delivery errors cleanly", async () => {
+    const regRes = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Unconfirmed User",
+        email: "unconfirmed.flow@example.com",
+      })
+    );
+    expect(regRes.statusCode).toBe(201);
+
+    // Requesting login OTP while UNCONFIRMED returns uniform 200 without blocking /auth/register/resend
+    const otpReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "unconfirmed.flow@example.com" })
+    );
+    expect(otpReq.statusCode).toBe(200);
+
+    const resendRes = await router(
+      apiEvent("POST", "/auth/register/resend", { email: "unconfirmed.flow@example.com" })
+    );
+    expect(resendRes.statusCode).toBe(200);
+
+    // Sandbox rejection and Cognito rate limits map cleanly instead of opaque 500s
+    const origSignUp = cognito.signUp.bind(cognito);
+    cognito.signUp = async () => {
+      throw Object.assign(
+        new Error("Email address is not verified in SES sandbox."),
+        { name: "InvalidParameterException" }
+      );
+    };
+    const sandboxErr = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Sandbox Blocked",
+        email: "sandbox.blocked@example.com",
+      })
+    );
+    expect(sandboxErr.statusCode).toBe(400);
+    expect(JSON.parse(sandboxErr.body).error.details?.reason).toBe("EMAIL_DELIVERY_FAILED");
+
+    cognito.signUp = async () => {
+      throw Object.assign(new Error("Attempt limit exceeded"), {
+        name: "LimitExceededException",
+      });
+    };
+    const rateErr = await router(
+      apiEvent("POST", "/auth/register", {
+        name: "Limit Exceeded",
+        email: "limit.exceeded@example.com",
+      })
+    );
+    expect(rateErr.statusCode).toBe(429);
+    expect(JSON.parse(rateErr.body).error.code).toBe("TOO_MANY_REQUESTS");
+
+    cognito.signUp = origSignUp;
+  });
+
+  it("authenticates ADMIN via CUSTOM_AUTH OTP and rejects invalid or reused ADMIN OTPs", async () => {
+    await users.createUserProfile({
+      userId: "sub-admin-otp",
+      name: "Clinic Admin",
+      email: "admin.otp@example.com",
+      role: "ADMIN",
+      status: "CONFIRMED",
+      emailVerified: true,
+      approvalStatus: "ACTIVE",
+    });
+    cognito.seedConfirmedUser({
+      sub: "sub-admin-otp",
+      email: "admin.otp@example.com",
+      name: "Clinic Admin",
+      groups: ["ADMIN"],
+    });
+
+    const otpReq = await router(
+      apiEvent("POST", "/auth/otp/request", { email: "admin.otp@example.com" })
+    );
+    expect(otpReq.statusCode).toBe(200);
+    const { challengeId } = JSON.parse(otpReq.body);
+
+    // Wrong OTP must fail
+    const badVerify = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "admin.otp@example.com",
+        otp: "000000",
+      })
+    );
+    expect(badVerify.statusCode).toBe(401);
+
+    // Valid OTP succeeds & grants ADMIN /me access
+    const validOtp = cognito.emailProvider.extractLatestOtp("admin.otp@example.com")!;
+    const okVerify = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "admin.otp@example.com",
+        otp: validOtp,
+      })
+    );
+    expect(okVerify.statusCode).toBe(200);
+    const tokens = JSON.parse(okVerify.body);
+    expect(tokens.user.role).toBe("ADMIN");
+
+    const meRes = await router(
+      apiEvent("GET", "/me", undefined, {
+        Authorization: `Bearer ${tokens.accessToken}`,
+      })
+    );
+    expect(meRes.statusCode).toBe(200);
+    expect(JSON.parse(meRes.body).role).toBe("ADMIN");
+
+    // Reusing the same OTP challenge fails closed
+    const replayRes = await router(
+      apiEvent("POST", "/auth/otp/verify", {
+        challengeId,
+        email: "admin.otp@example.com",
+        otp: validOtp,
+      })
+    );
+    expect(replayRes.statusCode).toBe(401);
+  });
 });

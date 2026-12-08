@@ -19,6 +19,9 @@ param(
   [string]$RazorpayWebhookSecret = $env:RAZORPAY_WEBHOOK_SECRET,
   [string]$OtpHmacSecret = $env:OTP_HMAC_SECRET,
   [string]$SessionEncryptionKey = $env:SESSION_ENCRYPTION_KEY,
+  [string]$BrevoApiKey = $env:BREVO_API_KEY,
+  [string]$BrevoSenderEmail = $env:BREVO_SENDER_EMAIL,
+  [string]$BrevoSenderName = $env:BREVO_SENDER_NAME,
   [string]$AwsProfile = ""
 )
 
@@ -66,6 +69,28 @@ function Read-SecretIfMissing {
   return $trimmed
 }
 
+function Read-OptionalSecret {
+  param(
+    [string]$CurrentValue,
+    [string]$PromptLabel,
+    [int]$MinLength = 16
+  )
+  $trimmed = if ($null -eq $CurrentValue) { "" } else { $CurrentValue.Trim() }
+  if (-not $trimmed) {
+    $secure = Read-Host -Prompt "$PromptLabel (optional; press Enter to skip)" -AsSecureString
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+      $trimmed = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim()
+    } finally {
+      [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+  }
+  if ($trimmed -and $trimmed.Length -lt $MinLength) {
+    throw "$PromptLabel must be at least $MinLength characters when supplied."
+  }
+  return $trimmed
+}
+
 $awsExe = Resolve-AwsCli
 if (-not $SecretName) { $SecretName = "doctor-appointment/$StageName/app-secrets" }
 if (-not $KmsAlias) { $KmsAlias = "alias/doctor-appointment-$StageName-secrets" }
@@ -97,6 +122,12 @@ function Invoke-AwsOptionalQuery {
 
 $rzpKeySecret = Read-SecretIfMissing -CurrentValue $RazorpayKeySecret -PromptLabel "Razorpay Test Key Secret (RAZORPAY_KEY_SECRET)" -MinLength 16
 $rzpWebhookSecret = Read-SecretIfMissing -CurrentValue $RazorpayWebhookSecret -PromptLabel "Razorpay Webhook Secret (RAZORPAY_WEBHOOK_SECRET)" -MinLength 16
+$resolvedBrevoApiKey = Read-OptionalSecret -CurrentValue $BrevoApiKey -PromptLabel "Brevo SMTP/API Key (BREVO_API_KEY)" -MinLength 16
+$resolvedBrevoSenderEmail = if ($null -eq $BrevoSenderEmail) { "" } else { $BrevoSenderEmail.Trim().ToLowerInvariant() }
+if ($resolvedBrevoSenderEmail -and $resolvedBrevoSenderEmail -notmatch "^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$") {
+  throw "BrevoSenderEmail must be a valid email address when supplied."
+}
+$resolvedBrevoSenderName = if ($null -eq $BrevoSenderName) { "" } else { $BrevoSenderName.Trim() }
 
 if ([string]::IsNullOrWhiteSpace($OtpHmacSecret)) {
   $OtpHmacSecret = New-HexSecret -ByteLength 32
@@ -139,12 +170,22 @@ if ($describeAlias.ExitCode -eq 0 -and $describeAlias.Output -and $describeAlias
   }
 }
 
-$secretPayload = [ordered]@{
+$secretMap = [ordered]@{
   razorpayKeySecret     = $rzpKeySecret
   razorpayWebhookSecret = $rzpWebhookSecret
   otpHmacSecret         = $OtpHmacSecret
   sessionEncryptionKey  = $SessionEncryptionKey
-} | ConvertTo-Json -Compress
+}
+if ($resolvedBrevoApiKey) {
+  $secretMap.brevoApiKey = $resolvedBrevoApiKey
+}
+if ($resolvedBrevoSenderEmail) {
+  $secretMap.brevoSenderEmail = $resolvedBrevoSenderEmail
+}
+if ($resolvedBrevoSenderName) {
+  $secretMap.brevoSenderName = $resolvedBrevoSenderName
+}
+$secretPayload = $secretMap | ConvertTo-Json -Compress
 
 $tempFile = [System.IO.Path]::GetTempFileName()
 try {

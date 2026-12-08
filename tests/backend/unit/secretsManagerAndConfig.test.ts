@@ -254,4 +254,33 @@ describe("Secrets Manager Bootstrap, Rotation & Env Guard Unit Tests", () => {
     });
     await expect(recoveryHandler()).rejects.toMatchObject({ statusCode: 500 });
   });
+
+  it("loads optional Brevo credentials from Secrets Manager and validates EMAIL_DELIVERY_PROVIDER", async () => {
+    const cfg = loadBackendConfig({
+      NODE_ENV: "production",
+      DYNAMODB_TABLE_NAME: "DoctorAppointmentTable-prod",
+      EMAIL_DELIVERY_PROVIDER: "brevo",
+    });
+    expect(cfg.EMAIL_DELIVERY_PROVIDER).toBe("brevo");
+
+    const loader = createSecretsLoader({
+      config: baseConfig(),
+      client: {
+        send: vi.fn(async () => ({
+          SecretString: JSON.stringify({
+            razorpayKeySecret: "rzp_test_secret_alpha_0123456789",
+            razorpayWebhookSecret: "whsec_current_secret_0123456789",
+            otpHmacSecret: "otp_hmac_secret_value_0123456789",
+            brevoApiKey: "xkeysib-test-secret-0123456789abcdef",
+            brevoSenderEmail: "OTP-Mailer@Clinic.Org ",
+            brevoSenderName: "Clinic OTP",
+          }),
+        })) as never,
+      },
+    });
+    const secrets = await loader.getSecrets();
+    expect(secrets.brevoApiKey).toBe("xkeysib-test-secret-0123456789abcdef");
+    expect(secrets.brevoSenderEmail).toBe("otp-mailer@clinic.org");
+    expect(secrets.brevoSenderName).toBe("Clinic OTP");
+  });
 });

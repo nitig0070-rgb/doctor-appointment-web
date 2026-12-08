@@ -293,4 +293,119 @@ describe("Cognito Custom Auth & PreSignUp triggers", () => {
       } as unknown as VerifyAuthChallengeResponseTriggerEvent)
     ).rejects.toMatchObject({ statusCode: 500 });
   });
+
+  it("delivers CUSTOM_AUTH login OTP via Brevo from APP_SECRETS_ARN and fails closed when brevoApiKey is missing (no silent SES fallback)", async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 201 })) as unknown as typeof fetch;
+    const brevoSecretLoader = createSecretsLoader({
+      config: {
+        NODE_ENV: "production",
+        AWS_REGION: "ap-south-1",
+        APP_SECRETS_ARN:
+          "arn:aws:secretsmanager:ap-south-1:123456789012:secret:app-secrets-Brevo1",
+        RAZORPAY_KEY_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT: "",
+        OTP_HMAC_SECRET: "",
+        SESSION_ENCRYPTION_KEY: "",
+      },
+      client: {
+        send: vi.fn(async () => ({
+          SecretString: JSON.stringify({
+            razorpayKeySecret: "rzp_test_secret_alpha_0123456789",
+            razorpayWebhookSecret: "whsec_current_secret_0123456789",
+            otpHmacSecret: TEST_HMAC_SECRET,
+            brevoApiKey: "xkeysib-live-test-0123456789abcdef",
+            brevoSenderEmail: "otp-sender@careportal.org",
+            brevoSenderName: "CarePortal Auth",
+          }),
+        })) as never,
+      },
+    });
+
+    const createHandler = createAuthChallengeHandler({
+      emailDeliveryProvider: "brevo",
+      secretsLoader: brevoSecretLoader,
+      fetchImpl: fetchMock,
+      nowSeconds: () => 1_800_000_000,
+    });
+
+    const created = await createHandler({
+      request: {
+        challengeName: "CUSTOM_CHALLENGE",
+        userAttributes: { email: "unverified.recipient@gmail.com" },
+        session: [],
+      },
+      response: {},
+    } as unknown as CreateAuthChallengeTriggerEvent);
+
+    expect(created.response.publicChallengeParameters).toEqual({
+      emailHint: "un***@gmail.com",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(
+      String(((fetchMock as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![1] as RequestInit).body)
+    );
+    expect(body.to).toEqual([{ email: "unverified.recipient@gmail.com" }]);
+    expect(body.sender).toEqual({ email: "otp-sender@careportal.org", name: "CarePortal Auth" });
+    expect(JSON.stringify(created.response)).not.toContain("xkeysib-live-test-0123456789abcdef");
+
+    // Verify OTP sent via Brevo verifies against Cognito VerifyAuthChallengeResponse
+    const otpMatch = String(body.textContent).match(/\b(\d{6})\b/);
+    expect(otpMatch?.[1]).toBeTruthy();
+    const verifyHandler = createVerifyAuthChallengeHandler({
+      secretsLoader: brevoSecretLoader,
+      nowSeconds: () => 1_800_000_030,
+    });
+    const verified = await verifyHandler({
+      request: {
+        userAttributes: { email: "unverified.recipient@gmail.com" },
+        privateChallengeParameters: created.response.privateChallengeParameters,
+        challengeAnswer: otpMatch![1]!,
+      },
+      response: { answerCorrect: false },
+    } as unknown as VerifyAuthChallengeResponseTriggerEvent);
+    expect(verified.response.answerCorrect).toBe(true);
+
+    // Missing brevoApiKey must fail explicitly (no silent SES fallback)
+    const missingBrevoLoader = createSecretsLoader({
+      config: {
+        NODE_ENV: "production",
+        AWS_REGION: "ap-south-1",
+        APP_SECRETS_ARN:
+          "arn:aws:secretsmanager:ap-south-1:123456789012:secret:app-secrets-MissingBrevo",
+        RAZORPAY_KEY_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS: "",
+        RAZORPAY_WEBHOOK_SECRET_PREVIOUS_EXPIRES_AT: "",
+        OTP_HMAC_SECRET: "",
+        SESSION_ENCRYPTION_KEY: "",
+      },
+      client: {
+        send: vi.fn(async () => ({
+          SecretString: JSON.stringify({
+            razorpayKeySecret: "rzp_test_secret_alpha_0123456789",
+            razorpayWebhookSecret: "whsec_current_secret_0123456789",
+            otpHmacSecret: TEST_HMAC_SECRET,
+          }),
+        })) as never,
+      },
+    });
+    const failingBrevoHandler = createAuthChallengeHandler({
+      emailDeliveryProvider: "brevo",
+      secretsLoader: missingBrevoLoader,
+      fromEmail: "otp-sender@careportal.org",
+      fetchImpl: fetchMock,
+    });
+    await expect(
+      failingBrevoHandler({
+        request: {
+          challengeName: "CUSTOM_CHALLENGE",
+          userAttributes: { email: "unverified.recipient@gmail.com" },
+          session: [],
+        },
+        response: {},
+      } as unknown as CreateAuthChallengeTriggerEvent)
+    ).rejects.toThrow(/brevoApiKey/);
+  });
 });

@@ -16,6 +16,8 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$SesFromEmail,
   [string]$SesIdentityArn = "",
+  [ValidateSet("ses", "brevo")]
+  [string]$EmailDeliveryProvider = "brevo",
   [string]$AllowedCorsOrigin = "https://doctor-appointment.example.com",
   [string]$AwsProfile = "",
   [switch]$NoConfirm
@@ -99,36 +101,50 @@ try {
     throw "SAM template validation failed."
   }
 
-  $overrides = @(
-    "StageName=$StageName",
-    "AllowedCorsOrigin=$AllowedCorsOrigin",
-    "SesFromEmail=$SesFromEmail",
-    "RazorpayKeyId=$RazorpayKeyId",
-    "AppSecretsArn=$AppSecretsArn"
-  )
+  $paramMap = [ordered]@{
+    StageName             = $StageName
+    AllowedCorsOrigin     = $AllowedCorsOrigin
+    SesFromEmail          = $SesFromEmail
+    SesIdentityArn        = $SesIdentityArn
+    EmailDeliveryProvider = $EmailDeliveryProvider
+    RazorpayKeyId         = $RazorpayKeyId
+    AppSecretsArn         = $AppSecretsArn
+  }
   if ($AppSecretsKmsKeyArn) {
-    $overrides += "AppSecretsKmsKeyArn=$AppSecretsKmsKeyArn"
-  }
-  if ($SesIdentityArn) {
-    $overrides += "SesIdentityArn=$SesIdentityArn"
+    $paramMap.AppSecretsKmsKeyArn = $AppSecretsKmsKeyArn
   }
 
-  $deployArgs = @(
-    "deploy",
-    "--template-file", $templateFile,
-    "--config-file", $samConfigFile,
-    "--stack-name", $StackName,
-    "--region", $Region,
-    "--parameter-overrides"
-  ) + $overrides
+  $tempParamsFile = Join-Path ([System.IO.Path]::GetTempPath()) ("sam-params-" + [guid]::NewGuid().ToString("N") + ".yaml")
+  try {
+    $yamlLines = foreach ($entry in $paramMap.GetEnumerator()) {
+      $escaped = ([string]$entry.Value).Replace("\", "\\").Replace('"', '\"')
+      '{0}: "{1}"' -f $entry.Key, $escaped
+    }
+    [System.IO.File]::WriteAllText(
+      $tempParamsFile,
+      ($yamlLines -join "`n") + "`n",
+      (New-Object System.Text.UTF8Encoding($false))
+    )
 
-  if ($AwsProfile) { $deployArgs += @("--profile", $AwsProfile) }
-  if ($NoConfirm) { $deployArgs += "--no-confirm-changeset" }
+    $deployArgs = @(
+      "deploy",
+      "--template-file", $templateFile,
+      "--config-file", $samConfigFile,
+      "--stack-name", $StackName,
+      "--region", $Region,
+      "--parameter-overrides", "file://$tempParamsFile"
+    )
 
-  Write-Host "Deploying stack '$StackName' to region '$Region'..."
-  & $samExe @deployArgs
-  if ($LASTEXITCODE -ne 0) {
-    throw "SAM deployment failed."
+    if ($AwsProfile) { $deployArgs += @("--profile", $AwsProfile) }
+    if ($NoConfirm) { $deployArgs += "--no-confirm-changeset" }
+
+    Write-Host "Deploying stack '$StackName' to region '$Region'..."
+    & $samExe @deployArgs
+    if ($LASTEXITCODE -ne 0) {
+      throw "SAM deployment failed."
+    }
+  } finally {
+    Remove-Item -Path $tempParamsFile -Force -ErrorAction SilentlyContinue
   }
 
   Write-Host ""

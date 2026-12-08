@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AwsCognitoAuthProvider } from "../../../backend/src/providers/cognitoAuthProvider.js";
 import {
   AwsSesEmailProvider,
+  BrevoEmailProvider,
   buildOtpLoginEmail,
 } from "../../../backend/src/providers/emailProvider.js";
 import { AppError } from "../../../backend/src/types/common.js";
@@ -109,5 +110,57 @@ describe("AwsSesEmailProvider & AwsCognitoAuthProvider SDK wrappers", () => {
 
     sendMock.mockResolvedValueOnce({});
     await expect(cognito.refreshTokens({ refreshToken: "bad" })).rejects.toThrow(AppError);
+  });
+
+  it("sends HTML OTP emails via BrevoEmailProvider and fails closed without leaking credentials or OTPs", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 201,
+    })) as unknown as typeof fetch;
+
+    const brevo = new BrevoEmailProvider({
+      apiKey: "xkeysib-test-secret-0123456789abcdef",
+      senderEmail: "sender@clinic-domain.org",
+      senderName: "Clinic Auth",
+      fetchImpl: fetchMock,
+    });
+
+    const msg = buildOtpLoginEmail({ otp: "654321", expiryMinutes: 5 });
+    await brevo.sendEmail({ to: "patient@gmail.com", ...msg });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, init] = (fetchMock as unknown as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(calledUrl).toBe("https://api.brevo.com/v3/smtp/email");
+    expect((init as RequestInit).headers).toMatchObject({
+      "api-key": "xkeysib-test-secret-0123456789abcdef",
+      "Content-Type": "application/json",
+    });
+    const parsedBody = JSON.parse(String((init as RequestInit).body));
+    expect(parsedBody).toMatchObject({
+      sender: { email: "sender@clinic-domain.org", name: "Clinic Auth" },
+      to: [{ email: "patient@gmail.com" }],
+      subject: msg.subject,
+    });
+    expect(parsedBody.textContent).toContain("654321");
+
+    const rateLimited = new BrevoEmailProvider({
+      apiKey: "xkeysib-test-secret-0123456789abcdef",
+      senderEmail: "sender@clinic-domain.org",
+      fetchImpl: (async () => ({ ok: false, status: 429 })) as unknown as typeof fetch,
+    });
+    await expect(
+      rateLimited.sendEmail({ to: "patient@gmail.com", ...msg })
+    ).rejects.toMatchObject({ statusCode: 429, code: "TOO_MANY_REQUESTS" });
+
+    const serverErr = new BrevoEmailProvider({
+      apiKey: "xkeysib-test-secret-0123456789abcdef",
+      senderEmail: "sender@clinic-domain.org",
+      fetchImpl: (async () => ({ ok: false, status: 401 })) as unknown as typeof fetch,
+    });
+    const err = await serverErr
+      .sendEmail({ to: "patient@gmail.com", ...msg })
+      .catch((e: unknown) => e as Error);
+    expect(err.message).not.toContain("xkeysib-test-secret-0123456789abcdef");
+    expect(err.message).not.toContain("654321");
   });
 });

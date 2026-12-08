@@ -15,12 +15,18 @@
     },
     "SesFromEmail": {
       "Type": "String",
-      "Description": "Verified SES sender email used for login OTP delivery; required"
+      "Description": "Verified sender email used for login OTP delivery; required"
     },
     "SesIdentityArn": {
       "Type": "String",
       "Default": "",
       "Description": "Optional verified Amazon SES identity ARN for SesFromEmail so Cognito registration emails use SES instead of the 50/day COGNITO_DEFAULT quota"
+    },
+    "EmailDeliveryProvider": {
+      "Type": "String",
+      "Default": "brevo",
+      "AllowedValues": ["ses", "brevo"],
+      "Description": "Login OTP delivery provider for Cognito CreateAuthChallenge ('brevo' reads brevoApiKey from AppSecretsArn to deliver OTPs without SES Sandbox limits; 'ses' uses Amazon SES)"
     },
     "RazorpayKeyId": {
       "Type": "String",
@@ -480,7 +486,8 @@
         "Environment": {
           "Variables": {
             "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
-            "SES_FROM_EMAIL": { "Ref": "SesFromEmail" }
+            "SES_FROM_EMAIL": { "Ref": "SesFromEmail" },
+            "EMAIL_DELIVERY_PROVIDER": { "Ref": "EmailDeliveryProvider" }
           }
         },
         "Policies": [
