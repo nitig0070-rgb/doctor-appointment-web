@@ -1,6 +1,11 @@
 import { loadBackendConfig } from "../config/env.js";
+import { createSecretsLoader, type SecretsLoader } from "../config/secrets.js";
 import { RateLimiter } from "../middleware/rateLimit.js";
 import { AwsCognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
+import {
+  resolveConfiguredEmailProvider,
+  type EmailProvider,
+} from "../providers/emailProvider.js";
 import {
   AwsApiGatewayWebSocketPublisher,
   NoopWebSocketPublisher,
@@ -16,6 +21,7 @@ import { NotificationService } from "../services/notificationService.js";
 export function createDefaultNotificationServiceFromEnv(options?: {
   includeRateLimiter?: boolean;
   env?: Record<string, string | undefined>;
+  emailProvider?: EmailProvider;
 }): NotificationService {
   const config = loadBackendConfig(options?.env);
   const db = new AwsDynamoDbAdapter({
@@ -44,6 +50,14 @@ export function createDefaultNotificationServiceFromEnv(options?: {
         region: config.AWS_REGION,
       })
     : new NoopWebSocketPublisher();
+  const emailProvider =
+    options?.emailProvider ??
+    (config.ENABLE_NOTIFICATION_EMAILS === "true"
+      ? resolveConfiguredEmailProvider({
+          env: options?.env,
+          requireCredentials: false,
+        })
+      : undefined);
 
   return new NotificationService({
     notifications,
@@ -53,7 +67,36 @@ export function createDefaultNotificationServiceFromEnv(options?: {
     audits,
     wsPublisher,
     ...(options?.includeRateLimiter ? { rateLimiter: new RateLimiter(db) } : {}),
+    emailProvider,
     enableNotificationEmails: config.ENABLE_NOTIFICATION_EMAILS === "true",
     wsEndpoint: config.WEBSOCKET_ENDPOINT,
+  });
+}
+
+export async function createDefaultNotificationServiceAsync(options?: {
+  includeRateLimiter?: boolean;
+  env?: Record<string, string | undefined>;
+  secretsLoader?: SecretsLoader;
+}): Promise<NotificationService> {
+  const config = loadBackendConfig(options?.env);
+  let emailProvider: EmailProvider | undefined;
+  if (config.ENABLE_NOTIFICATION_EMAILS === "true") {
+    const loader =
+      options?.secretsLoader ??
+      ((config.APP_SECRETS_ARN ?? "").trim()
+        ? createSecretsLoader({ config })
+        : undefined);
+    const secrets = loader ? await loader.getSecrets() : undefined;
+    emailProvider = resolveConfiguredEmailProvider({
+      env: options?.env,
+      secrets,
+      requireCredentials: false,
+    });
+  }
+
+  return createDefaultNotificationServiceFromEnv({
+    includeRateLimiter: options?.includeRateLimiter,
+    env: options?.env,
+    emailProvider,
   });
 }

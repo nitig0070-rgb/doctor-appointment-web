@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { requireRole } from "../middleware/auth.js";
 import type { RateLimiter } from "../middleware/rateLimit.js";
-import type { EmailProvider } from "../providers/emailProvider.js";
+import {
+  buildNotificationEmail,
+  type EmailProvider,
+} from "../providers/emailProvider.js";
+import { maskEmail } from "../security/otpCrypto.js";
 import type { WebSocketPublisher } from "../providers/websocketProvider.js";
 import type { AuditRepository } from "../repositories/auditRepository.js";
 import type { DoctorRepository } from "../repositories/doctorRepository.js";
@@ -501,6 +505,7 @@ export class NotificationService {
 
       const recipients = await this.resolveAuthorizedRecipients(leased);
       const isTransientSyncOnly = leased.eventType === "PAYMENT_ORDER_CREATED";
+      const createdEmailSpecs: RecipientMessageSpec[] = [];
 
       for (const spec of recipients) {
         const entityEvent = {
@@ -569,12 +574,22 @@ export class NotificationService {
             },
             nowEpoch
           );
+          if (
+            spec.category === "APPOINTMENT" ||
+            spec.category === "REPORT" ||
+            spec.category === "PRESCRIPTION"
+          ) {
+            createdEmailSpecs.push(spec);
+          }
         }
       }
 
-      // Feature-flagged email delivery (deferred / disabled in Increment 9A)
-      if (this.deps.enableNotificationEmails && this.deps.emailProvider) {
-        // Intentional no-op placeholder gated off until email templates are enabled.
+      if (
+        this.deps.enableNotificationEmails &&
+        this.deps.emailProvider &&
+        createdEmailSpecs.length > 0
+      ) {
+        await this.dispatchEmailNotifications(leased, createdEmailSpecs);
       }
 
       await this.deps.notifications.markOutboxDispatched({
@@ -600,6 +615,51 @@ export class NotificationService {
         outcome: deadLetter ? "DEAD_LETTER" : "RETRIED",
         staleConnectionsRemoved,
       };
+    }
+  }
+
+  private async dispatchEmailNotifications(
+    outbox: NotificationOutboxRecord,
+    specs: RecipientMessageSpec[]
+  ): Promise<void> {
+    if (!this.deps.emailProvider) return;
+    for (const spec of specs) {
+      const user = await this.deps.users.getByUserId(spec.userId);
+      const email = user?.email?.trim().toLowerCase();
+      if (!email || !email.includes("@")) {
+        continue;
+      }
+      const payload = buildNotificationEmail({
+        category: spec.category,
+        title: spec.title,
+        message: spec.message,
+        appointmentId: outbox.appointmentId,
+      });
+      try {
+        await this.deps.emailProvider.sendEmail({
+          to: email,
+          ...payload,
+        });
+        console.info(
+          JSON.stringify({
+            event: "NOTIFICATION_EMAIL_SENT",
+            eventType: outbox.eventType,
+            category: spec.category,
+            emailHint: maskEmail(email),
+          })
+        );
+      } catch (err) {
+        const errorName = err instanceof Error ? err.name : "Error";
+        console.warn(
+          JSON.stringify({
+            event: "NOTIFICATION_EMAIL_FAILED",
+            eventType: outbox.eventType,
+            category: spec.category,
+            emailHint: maskEmail(email),
+            errorName,
+          })
+        );
+      }
     }
   }
 

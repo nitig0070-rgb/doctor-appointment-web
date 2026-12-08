@@ -13,6 +13,7 @@ import { createCognitoJwtVerifier, type JwtVerifier } from "../middleware/auth.j
 import { createApiRouter, toErrorResponse, type RouteDefinition } from "../middleware/http.js";
 import { RateLimiter } from "../middleware/rateLimit.js";
 import { AwsCognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
+import { resolveConfiguredEmailProvider } from "../providers/emailProvider.js";
 import { HttpRazorpayProvider } from "../providers/razorpayProvider.js";
 import { AwsS3StorageProvider } from "../providers/s3StorageProvider.js";
 import {
@@ -154,6 +155,10 @@ async function createDefaultDependencies(
         region: config.AWS_REGION,
       })
     : new NoopWebSocketPublisher();
+  const emailProvider =
+    config.ENABLE_NOTIFICATION_EMAILS === "true"
+      ? resolveConfiguredEmailProvider({ secrets, requireCredentials: false })
+      : undefined;
   notificationService = new NotificationService({
     notifications,
     users,
@@ -163,6 +168,7 @@ async function createDefaultDependencies(
     wsPublisher,
     idempotency,
     rateLimiter,
+    emailProvider,
     enableNotificationEmails: config.ENABLE_NOTIFICATION_EMAILS === "true",
     wsEndpoint: config.WEBSOCKET_ENDPOINT,
   });

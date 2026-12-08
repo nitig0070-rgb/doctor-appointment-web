@@ -1,6 +1,7 @@
 import { loadBackendConfig } from "../config/env.js";
 import { createSecretsLoader, type SecretsLoader } from "../config/secrets.js";
 import { AwsCognitoAuthProvider } from "../providers/cognitoAuthProvider.js";
+import { resolveConfiguredEmailProvider } from "../providers/emailProvider.js";
 import { HttpRazorpayProvider } from "../providers/razorpayProvider.js";
 import {
   AwsApiGatewayWebSocketPublisher,
@@ -26,7 +27,7 @@ async function createDefaultPaymentService(
 ): Promise<PaymentService> {
   const config = loadBackendConfig();
   const secretsLoader = customSecretsLoader ?? createSecretsLoader({ config });
-  await secretsLoader.getSecrets();
+  const secrets = await secretsLoader.getSecrets();
 
   const db = new AwsDynamoDbAdapter({
     tableName: config.DYNAMODB_TABLE_NAME,
@@ -58,6 +59,10 @@ async function createDefaultPaymentService(
         region: config.AWS_REGION,
       })
     : new NoopWebSocketPublisher();
+  const emailProvider =
+    config.ENABLE_NOTIFICATION_EMAILS === "true"
+      ? resolveConfiguredEmailProvider({ secrets, requireCredentials: false })
+      : undefined;
   const notificationService = new NotificationService({
     notifications,
     users,
@@ -65,6 +70,7 @@ async function createDefaultPaymentService(
     doctorService,
     audits,
     wsPublisher,
+    emailProvider,
     enableNotificationEmails: config.ENABLE_NOTIFICATION_EMAILS === "true",
     wsEndpoint: config.WEBSOCKET_ENDPOINT,
   });

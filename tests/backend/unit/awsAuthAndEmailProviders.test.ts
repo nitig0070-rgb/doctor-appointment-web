@@ -5,7 +5,9 @@ import { AwsCognitoAuthProvider } from "../../../backend/src/providers/cognitoAu
 import {
   AwsSesEmailProvider,
   BrevoEmailProvider,
+  buildNotificationEmail,
   buildOtpLoginEmail,
+  resolveConfiguredEmailProvider,
 } from "../../../backend/src/providers/emailProvider.js";
 import { AppError } from "../../../backend/src/types/common.js";
 
@@ -162,5 +164,43 @@ describe("AwsSesEmailProvider & AwsCognitoAuthProvider SDK wrappers", () => {
       .catch((e: unknown) => e as Error);
     expect(err.message).not.toContain("xkeysib-test-secret-0123456789abcdef");
     expect(err.message).not.toContain("654321");
+  });
+
+  it("builds HTML-escaped notification emails and resolves Brevo/SES providers safely", async () => {
+    const email = buildNotificationEmail({
+      category: "PRESCRIPTION",
+      title: "Prescription\r\nIssued <script>",
+      message: "Prescription v1 ready for & appointment <b>apt_1</b>.",
+      appointmentId: "apt_1",
+    });
+
+    expect(email.subject).toBe("[CarePortal] Prescription Issued <script>");
+    expect(email.subject).not.toMatch(/[\r\n]/);
+    expect(email.htmlBody).toContain("&lt;script&gt;");
+    expect(email.htmlBody).toContain("&amp; appointment &lt;b&gt;apt_1&lt;&#x2F;b&gt;");
+
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 201 });
+    const brevo = resolveConfiguredEmailProvider({
+      env: {
+        EMAIL_DELIVERY_PROVIDER: "brevo",
+        SES_FROM_EMAIL: "noreply@clinic-domain.org",
+      },
+      secrets: {
+        brevoApiKey: "xkeysib-notif-secret-0123456789abcdef",
+        brevoSenderEmail: "clinic@clinic-domain.org",
+        brevoSenderName: "CarePortal",
+      },
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(brevo).toBeInstanceOf(BrevoEmailProvider);
+    await brevo!.sendEmail({ to: "patient@gmail.com", ...email });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    expect(
+      resolveConfiguredEmailProvider({
+        env: { EMAIL_DELIVERY_PROVIDER: "brevo", SES_FROM_EMAIL: "noreply@clinic.org" },
+        requireCredentials: false,
+      })
+    ).toBeUndefined();
   });
 });

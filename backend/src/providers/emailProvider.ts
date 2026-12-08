@@ -1,4 +1,5 @@
 import { SESClient, SendEmailCommand } from "@aws-sdk/client-ses";
+import type { AppSecrets } from "../config/secrets.js";
 import { escapeHtml } from "../security/sanitize.js";
 import { AppError } from "../types/common.js";
 
@@ -150,4 +151,117 @@ export class BrevoEmailProvider implements EmailProvider {
       clearTimeout(timer);
     }
   }
+}
+
+function sanitizeEmailHeaderValue(value: string): string {
+  return value.replace(/[\r\n\0]+/g, " ").trim();
+}
+
+export function buildNotificationEmail(params: {
+  category: "APPOINTMENT" | "REPORT" | "PRESCRIPTION" | "PAYMENT" | "SYSTEM";
+  title: string;
+  message: string;
+  appointmentId?: string;
+}): {
+  subject: string;
+  htmlBody: string;
+  textBody: string;
+} {
+  const cleanTitle = sanitizeEmailHeaderValue(params.title);
+  const cleanMessage = sanitizeEmailHeaderValue(params.message);
+  const categoryLabel =
+    params.category === "APPOINTMENT"
+      ? "Appointment Update"
+      : params.category === "REPORT"
+        ? "Medical Report"
+        : params.category === "PRESCRIPTION"
+          ? "Prescription"
+          : "CarePortal Notice";
+
+  const safeTitle = escapeHtml(cleanTitle);
+  const safeMessage = escapeHtml(cleanMessage);
+  const safeCategory = escapeHtml(categoryLabel);
+  const refLine = params.appointmentId
+    ? `<p style="color:#475569;font-size:13px;">Reference: <strong>${escapeHtml(params.appointmentId)}</strong></p>`
+    : "";
+  const refText = params.appointmentId ? `\nReference: ${params.appointmentId}` : "";
+
+  return {
+    subject: `[CarePortal] ${cleanTitle}`,
+    htmlBody: [
+      `<div style="font-family:Arial,sans-serif;max-width:560px;line-height:1.5;color:#0f172a;">`,
+      `<p style="font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:#0284c7;margin:0 0 8px;">${safeCategory}</p>`,
+      `<h2 style="margin:0 0 12px;font-size:18px;">${safeTitle}</h2>`,
+      `<p style="margin:0 0 12px;">${safeMessage}</p>`,
+      refLine,
+      `<p style="color:#64748b;font-size:12px;margin-top:16px;">Sign in to your CarePortal account to view full clinical details.</p>`,
+      `</div>`,
+    ].join(""),
+    textBody: `${categoryLabel}: ${cleanTitle}\n\n${cleanMessage}${refText}\n\nSign in to your CarePortal account to view full clinical details.`,
+  };
+}
+
+export function resolveConfiguredEmailProvider(options?: {
+  emailDeliveryProvider?: "ses" | "brevo";
+  env?: Record<string, string | undefined>;
+  secrets?: Pick<AppSecrets, "brevoApiKey" | "brevoSenderEmail" | "brevoSenderName">;
+  fromEmail?: string;
+  brevoApiUrl?: string;
+  fetchImpl?: typeof fetch;
+  requireCredentials?: boolean;
+}): EmailProvider | undefined {
+  const envSource = options?.env ?? process.env;
+  const rawMode = (
+    options?.emailDeliveryProvider ??
+    envSource.EMAIL_DELIVERY_PROVIDER ??
+    "ses"
+  )
+    .trim()
+    .toLowerCase();
+
+  if (rawMode !== "ses" && rawMode !== "brevo") {
+    throw new Error(`Unsupported EMAIL_DELIVERY_PROVIDER '${rawMode}'. Expected 'ses' or 'brevo'.`);
+  }
+
+  if (rawMode === "brevo") {
+    const apiKey = (options?.secrets?.brevoApiKey ?? envSource.BREVO_API_KEY ?? "").trim();
+    const senderEmail = (
+      options?.fromEmail ??
+      options?.secrets?.brevoSenderEmail ??
+      envSource.BREVO_SENDER_EMAIL ??
+      envSource.SES_FROM_EMAIL ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    if (!apiKey || apiKey.length < 16 || !BASIC_EMAIL_RE.test(senderEmail) || senderEmail.endsWith("@example.com")) {
+      if (options?.requireCredentials) {
+        throw new Error("Brevo email delivery requires brevoApiKey and verified sender email");
+      }
+      return undefined;
+    }
+
+    return new BrevoEmailProvider({
+      apiKey,
+      senderEmail,
+      senderName:
+        options?.secrets?.brevoSenderName ??
+        (envSource.BREVO_SENDER_NAME?.trim() || undefined),
+      apiUrl: options?.brevoApiUrl,
+      fetchImpl: options?.fetchImpl,
+    });
+  }
+
+  const fromEmail = (options?.fromEmail ?? envSource.SES_FROM_EMAIL ?? "").trim().toLowerCase();
+  if (!BASIC_EMAIL_RE.test(fromEmail) || fromEmail.endsWith("@example.com")) {
+    if (options?.requireCredentials) {
+      throw new Error("SES_FROM_EMAIL must be configured with a verified SES sender address");
+    }
+    return undefined;
+  }
+
+  return new AwsSesEmailProvider({
+    region: envSource.AWS_REGION ?? "ap-south-1",
+    fromEmail,
+  });
 }

@@ -1,4 +1,4 @@
-import { createDefaultNotificationServiceFromEnv } from "./notificationRuntime.js";
+import { createDefaultNotificationServiceAsync } from "./notificationRuntime.js";
 import type {
   NotificationRecoverySweepResult,
   NotificationService,
@@ -13,7 +13,7 @@ export function createNotificationRecoveryHandler(
 
   return async function handleNotificationRecovery(): Promise<NotificationRecoverySweepResult> {
     if (!cachedService) {
-      cachedService = createDefaultNotificationServiceFromEnv();
+      cachedService = await createDefaultNotificationServiceAsync();
     }
     const result = await cachedService.runRecoverySweep();
     const hasDeadLetter = result.deadLettered > 0;

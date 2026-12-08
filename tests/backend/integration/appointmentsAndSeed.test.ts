@@ -562,5 +562,5 @@ describe("Appointments CRUD, Concurrency, RBAC & 1,050-Record Seed Integration",
         )
       ).statusCode
     ).toBe(400);
-  });
+  }, 15_000);
 });

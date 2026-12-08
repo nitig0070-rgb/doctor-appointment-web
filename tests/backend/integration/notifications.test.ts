@@ -59,7 +59,12 @@ class LiveRecorderWsPublisher implements WebSocketPublisher {
 }
 
 describe("Increment 9A Notifications Outbox, WebSocket Delivery, RBAC & Recovery Integration", () => {
-  async function setupStack() {
+  async function setupStack(options?: {
+    enableNotificationEmails?: boolean;
+    customEmailProvider?: {
+      sendEmail: (input: { to: string; subject: string; htmlBody: string; textBody: string }) => Promise<void>;
+    };
+  }) {
     const db = new InMemoryDynamoDbAdapter();
     const storage = new MockS3StorageProvider();
     const razorpayHarness = new InMemoryRazorpayTestHarness();
@@ -174,8 +179,8 @@ describe("Increment 9A Notifications Outbox, WebSocket Delivery, RBAC & Recovery
       wsPublisher,
       idempotency,
       rateLimiter,
-      emailProvider,
-      enableNotificationEmails: false, // Must remain disabled in Increment 9A
+      emailProvider: options?.customEmailProvider ?? emailProvider,
+      enableNotificationEmails: options?.enableNotificationEmails ?? false,
       wsEndpoint: "wss://ws.example.com/prod",
       nowSeconds,
     });
@@ -715,5 +720,139 @@ describe("Increment 9A Notifications Outbox, WebSocket Delivery, RBAC & Recovery
         })
       ).rejects.toMatchObject({ statusCode: 401 });
     }
+  });
+
+  it("dispatches clinical notification emails for appointments, reports, and prescriptions when enabled without breaking on email errors", async () => {
+    const deliveredEmails: Array<{ to: string; subject: string; textBody: string }> = [];
+    let failNextEmail = false;
+    const { req, storage, razorpayHarness, advance } = await setupStack({
+      enableNotificationEmails: true,
+      customEmailProvider: {
+        async sendEmail(input) {
+          if (failNextEmail) {
+            failNextEmail = false;
+            throw new Error("Transient Brevo 502");
+          }
+          deliveredEmails.push({
+            to: input.to,
+            subject: input.subject,
+            textBody: input.textBody,
+          });
+        },
+      },
+    });
+
+    const bookRes = await req({
+      method: "POST",
+      path: "/appointments",
+      token: "tok-p1",
+      idempotencyKey: "idem-email-book",
+      body: {
+        doctorId: "doc_notif_1",
+        date: "2026-12-15",
+        startTime: "10:00",
+        reason: "Email delivery verification",
+      },
+    });
+    expect(bookRes.statusCode).toBe(201);
+    const appointmentId = (JSON.parse(bookRes.body) as { appointment: { appointmentId: string } })
+      .appointment.appointmentId;
+    expect(deliveredEmails.map((m) => m.to).sort()).toEqual([
+      "doc1@example.com",
+      "pat1@example.com",
+    ]);
+
+    const uploadRes = await req({
+      method: "POST",
+      path: `/appointments/${appointmentId}/reports/upload-url`,
+      token: "tok-p1",
+      body: {
+        fileName: "labs.pdf",
+        contentType: "application/pdf",
+        sizeBytes: PDF_BYTES.byteLength,
+      },
+    });
+    expect(uploadRes.statusCode).toBe(201);
+    const { report, requiredHeaders } = JSON.parse(uploadRes.body) as {
+      report: { reportId: string };
+      requiredHeaders: Record<string, string>;
+    };
+    storage.simulateClientPut({
+      key: `staging/reports/${appointmentId}/${report.reportId}.pdf`,
+      body: PDF_BYTES,
+      headers: requiredHeaders,
+    });
+
+    const confirmRptRes = await req({
+      method: "POST",
+      path: `/appointments/${appointmentId}/reports/${report.reportId}/confirm`,
+      token: "tok-p1",
+    });
+    expect(confirmRptRes.statusCode).toBe(200);
+    expect(deliveredEmails.some((m) => m.subject.includes("Medical Report Ready"))).toBe(true);
+
+    // Confirm appointment and complete payment (payment notifications stay in-app/WS only)
+    const confirmApptRes = await req({
+      method: "PATCH",
+      path: `/appointments/${appointmentId}/status`,
+      token: "tok-d1",
+      body: { status: "CONFIRMED" },
+    });
+    expect(confirmApptRes.statusCode).toBe(200);
+
+    const beforePayCount = deliveredEmails.length;
+    const ordRes = await req({
+      method: "POST",
+      path: `/appointments/${appointmentId}/payments/order`,
+      token: "tok-p1",
+    });
+    expect(ordRes.statusCode).toBe(201);
+    const { checkout } = JSON.parse(ordRes.body) as {
+      checkout: { orderId: string; amountPaise: number };
+    };
+    razorpayHarness.seedPayment({
+      id: "pay_NotifEmail001",
+      entity: "payment",
+      amount: checkout.amountPaise,
+      currency: "INR",
+      status: "captured",
+      order_id: checkout.orderId,
+    });
+    const verifyRes = await req({
+      method: "POST",
+      path: `/appointments/${appointmentId}/payments/verify`,
+      token: "tok-p1",
+      body: {
+        razorpay_order_id: checkout.orderId,
+        razorpay_payment_id: "pay_NotifEmail001",
+        razorpay_signature: computeCheckoutSignature({
+          orderId: checkout.orderId,
+          paymentId: "pay_NotifEmail001",
+          keySecret: RZP_KEY_SECRET,
+        }),
+      },
+    });
+    expect(verifyRes.statusCode).toBe(200);
+    expect(deliveredEmails.length).toBe(beforePayCount);
+
+    // Advance to consultation date so prescription prescribedDate <= currentIstDate
+    advance(5 * 24 * 3600);
+    failNextEmail = true;
+    const rxRes = await req({
+      method: "POST",
+      path: `/appointments/${appointmentId}/prescriptions`,
+      token: "tok-d1",
+      body: {
+        prescribedDate: "2026-12-15",
+        diagnosisSummary: "Classic migraine",
+        medicines: [
+          { name: "Sumatriptan", dosage: "50 mg", frequency: "PRN", duration: "10 days" },
+        ],
+      },
+    });
+    expect(rxRes.statusCode).toBe(201);
+    const rxEmails = deliveredEmails.filter((m) => m.subject.includes("Prescription Issued"));
+    expect(rxEmails).toHaveLength(1);
+    expect(rxEmails[0]!.textBody).not.toContain("Sumatriptan");
   });
 });
