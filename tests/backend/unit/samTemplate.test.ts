@@ -235,7 +235,12 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
         { Ref: "AWS::NoValue" },
       ],
     });
-    expect(notifProps.Environment.Variables.ENABLE_NOTIFICATION_EMAILS).toBe("false");
+    expect(notifProps.Environment.Variables.ENABLE_NOTIFICATION_EMAILS).toEqual({
+      Ref: "EnableNotificationEmails",
+    });
+    expect(notifProps.Environment.Variables.EMAIL_DELIVERY_PROVIDER).toEqual({
+      Ref: "EmailDeliveryProvider",
+    });
     expect(notifProps.Environment.Variables.WEBSOCKET_ENDPOINT).toBeDefined();
     expect(notifProps.Events.NotificationRecoverySchedule?.Properties.Schedule).toBe(
       "rate(2 minutes)"
@@ -244,8 +249,9 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
       (s) => s.Action
     );
     expect(notifActions).toContain("execute-api:ManageConnections");
+    expect(notifActions).toContain("secretsmanager:GetSecretValue");
+    expect(notifActions).toContain("ses:SendEmail");
     expect(notifActions.some((a) => a.startsWith("s3:"))).toBe(false);
-    expect(notifActions.some((a) => a.startsWith("secretsmanager:"))).toBe(false);
 
     expect(template.Resources.NotificationRecoveryLogGroup?.Type).toBe("AWS::Logs::LogGroup");
     expect(template.Resources.NotificationRecoveryDeadLetterMetricFilter?.Type).toBe(
@@ -283,6 +289,7 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
       "CognitoVerifyAuthChallengeFunction",
       "RestApiRouterFunction",
       "PaymentRecoveryFunction",
+      "NotificationRecoveryFunction",
     ]) {
       const props = template.Resources[secretReader]?.Properties as {
         Policies: Array<{ Statement?: Array<{ Action: string[]; Resource: { "Fn::If"?: unknown[] } }> }>;
@@ -335,8 +342,13 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
       Type: "String",
       Default: "brevo",
     });
+    expect(fullTemplate.Parameters.EnableNotificationEmails).toMatchObject({
+      Type: "String",
+      Default: "true",
+    });
 
     const restFnProps = template.Resources.RestApiRouterFunction?.Properties as {
+      Environment: { Variables: Record<string, unknown> };
       Policies: Array<{
         Statement?: Array<{
           Action: string[];
@@ -345,6 +357,12 @@ describe("SAM Production Template Validation (/infra/sam_template_prod.json)", (
         }>;
       }>;
     };
+    expect(restFnProps.Environment.Variables.ENABLE_NOTIFICATION_EMAILS).toEqual({
+      Ref: "EnableNotificationEmails",
+    });
+    expect(restFnProps.Environment.Variables.EMAIL_DELIVERY_PROVIDER).toEqual({
+      Ref: "EmailDeliveryProvider",
+    });
     const restStmts = restFnProps.Policies.flatMap((p) => p.Statement ?? []);
     const restSesStmt = restStmts.find((s) => s.Action.includes("ses:SendEmail"));
     expect(restSesStmt?.Condition?.StringEquals?.["ses:FromAddress"]).toEqual({

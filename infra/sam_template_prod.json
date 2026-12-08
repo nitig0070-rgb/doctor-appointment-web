@@ -26,7 +26,13 @@
       "Type": "String",
       "Default": "brevo",
       "AllowedValues": ["ses", "brevo"],
-      "Description": "Login OTP delivery provider for Cognito CreateAuthChallenge ('brevo' reads brevoApiKey from AppSecretsArn to deliver OTPs without SES Sandbox limits; 'ses' uses Amazon SES)"
+      "Description": "Email delivery provider for Cognito CreateAuthChallenge and clinical notification emails ('brevo' reads brevoApiKey from AppSecretsArn without SES Sandbox limits; 'ses' uses Amazon SES)"
+    },
+    "EnableNotificationEmails": {
+      "Type": "String",
+      "Default": "true",
+      "AllowedValues": ["true", "false"],
+      "Description": "Enable email delivery for appointment, report, and prescription notifications using the configured EmailDeliveryProvider"
     },
     "RazorpayKeyId": {
       "Type": "String",
@@ -269,7 +275,6 @@
         "GenerateSecret": false,
         "ExplicitAuthFlows": [
           "ALLOW_CUSTOM_AUTH",
-          "ALLOW_ADMIN_USER_PASSWORD_AUTH",
           "ALLOW_REFRESH_TOKEN_AUTH"
         ],
         "AccessTokenValidity": 1,
@@ -597,13 +602,14 @@
             "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
             "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
             "SES_FROM_EMAIL": { "Ref": "SesFromEmail" },
+            "EMAIL_DELIVERY_PROVIDER": { "Ref": "EmailDeliveryProvider" },
             "ALLOWED_CORS_ORIGIN": { "Ref": "AllowedCorsOrigin" },
             "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
             "RAZORPAY_KEY_ID": { "Ref": "RazorpayKeyId" },
             "WEBSOCKET_ENDPOINT": {
               "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
             },
-            "ENABLE_NOTIFICATION_EMAILS": "false"
+            "ENABLE_NOTIFICATION_EMAILS": { "Ref": "EnableNotificationEmails" }
           }
         },
         "Policies": [
@@ -670,7 +676,6 @@
                 "Action": [
                   "cognito-idp:AdminCreateUser",
                   "cognito-idp:AdminSetUserPassword",
-                  "cognito-idp:AdminInitiateAuth",
                   "cognito-idp:AdminAddUserToGroup",
                   "cognito-idp:AdminRemoveUserFromGroup",
                   "cognito-idp:AdminGetUser",
@@ -880,15 +885,19 @@
             { "Ref": "AWS::NoValue" }
           ]
         },
+        "KmsKeyArn": { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
         "Environment": {
           "Variables": {
             "DYNAMODB_TABLE_NAME": { "Ref": "DoctorAppointmentTable" },
             "COGNITO_USER_POOL_ID": { "Ref": "DoctorAppointmentUserPool" },
             "COGNITO_CLIENT_ID": { "Ref": "DoctorAppointmentUserPoolClient" },
+            "APP_SECRETS_ARN": { "Ref": "AppSecretsArn" },
+            "SES_FROM_EMAIL": { "Ref": "SesFromEmail" },
+            "EMAIL_DELIVERY_PROVIDER": { "Ref": "EmailDeliveryProvider" },
             "WEBSOCKET_ENDPOINT": {
               "Fn::Sub": "https://${DoctorAppointmentWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
             },
-            "ENABLE_NOTIFICATION_EMAILS": "false"
+            "ENABLE_NOTIFICATION_EMAILS": { "Ref": "EnableNotificationEmails" }
           }
         },
         "Policies": [
@@ -899,6 +908,35 @@
           },
           {
             "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": { "Ref": "AppSecretsArn" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["kms:Decrypt"],
+                "Resource": {
+                  "Fn::If": [
+                    "HasAppSecretsKmsKeyArn",
+                    [
+                      { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] },
+                      { "Ref": "AppSecretsKmsKeyArn" }
+                    ],
+                    { "Fn::GetAtt": ["ApplicationKmsKey", "Arn"] }
+                  ]
+                }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["ses:SendEmail", "ses:SendRawEmail"],
+                "Resource": "*",
+                "Condition": {
+                  "StringEquals": {
+                    "ses:FromAddress": { "Ref": "SesFromEmail" }
+                  }
+                }
+              },
               {
                 "Effect": "Allow",
                 "Action": ["execute-api:ManageConnections"],

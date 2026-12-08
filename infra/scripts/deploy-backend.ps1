@@ -18,6 +18,8 @@ param(
   [string]$SesIdentityArn = "",
   [ValidateSet("ses", "brevo")]
   [string]$EmailDeliveryProvider = "brevo",
+  [ValidateSet("true", "false")]
+  [string]$EnableNotificationEmails = "true",
   [string]$AllowedCorsOrigin = "https://doctor-appointment.example.com",
   [string]$AwsProfile = "",
   [switch]$NoConfirm
@@ -106,8 +108,9 @@ try {
     AllowedCorsOrigin     = $AllowedCorsOrigin
     SesFromEmail          = $SesFromEmail
     SesIdentityArn        = $SesIdentityArn
-    EmailDeliveryProvider = $EmailDeliveryProvider
-    RazorpayKeyId         = $RazorpayKeyId
+    EmailDeliveryProvider    = $EmailDeliveryProvider
+    EnableNotificationEmails = $EnableNotificationEmails
+    RazorpayKeyId            = $RazorpayKeyId
     AppSecretsArn         = $AppSecretsArn
   }
   if ($AppSecretsKmsKeyArn) {
